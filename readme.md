@@ -49,3 +49,9 @@ from original bin │        ▼
 
 # recompiling
 being worked on, need to order/get a donor watch 
+
+# tooling
+- `tools/actfw.py` unpacks, repacks (byte-identical) and verifies the OTA file. See [tools/README.md](tools/README.md).
+- `emulator/leopard_emu.py` boots firmware on an emulated ATS3089C before you flash it. The stock image gets to the UI service. See [emulator/README.md](emulator/README.md).
+- [docs/flash-safety.md](docs/flash-safety.md): how the bootloader protects the watch and the order of hardware tests.
+- [docs/claude-overlay-plan.md](docs/claude-overlay-plan.md): the plan for a Claude agent overlay on the stock firmware.
