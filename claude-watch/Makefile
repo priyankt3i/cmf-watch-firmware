@@ -4,7 +4,7 @@ SDK_REV ?= 1ffefa8f2f4a82d8a6d0e3dc6901269dd95fb983
 KEY ?= $(HOME)/.config/claude-watch/key
 HOST := $(shell rustc -vV | sed -n 's/^host: //p')
 
-.PHONY: sdk test test-app test-bridge build build-dev sim clean
+.PHONY: sdk test test-app test-bridge build build-dev sim install scan clean
 
 # the SDK, pinned: path dependencies of the app, the wp2apps tool of the bridge
 sdk:
@@ -31,6 +31,16 @@ build-dev:
 
 sim:
 	scripts/sim --tcp 7600
+
+# the watch's address (macOS: a CoreBluetooth UUID; keep it to yourself); turn the phone's Bluetooth off first
+scan:
+	cd .sdk/cmf-watch-sdk && uv run --locked wp2apps scan --show-address
+
+# writes to your watch: make install ADDRESS=<uuid from make scan>
+install:
+	@test -n "$(ADDRESS)" || { echo "usage: make install ADDRESS=<uuid from make scan>"; exit 1; }
+	@test -f target/claude.wp2app || { echo "no target/claude.wp2app: run make build"; exit 1; }
+	cd .sdk/cmf-watch-sdk && uv run --locked wp2apps install $(CURDIR)/target/claude.wp2app --address $(ADDRESS)
 
 clean:
 	rm -rf target

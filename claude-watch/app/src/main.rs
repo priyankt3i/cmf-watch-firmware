@@ -217,7 +217,10 @@ mod device {
             match api.event(wait) {
                 Some(e) if e.kind == BUTTON => break,
                 Some(e) if e.kind == PAUSE => {
+                    // swiped away from the page (or a stock popup): no motor, no screen hold until RESUME
                     motor.off();
+                    api.keep_screen_on(false);
+                    awake_until = None;
                     if !paused(api) {
                         break;
                     }

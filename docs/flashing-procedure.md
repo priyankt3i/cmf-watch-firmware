@@ -1,204 +1,196 @@
-# Flashing `build/claude.bin` to the CMF Watch Pro 2 — step by step
+# Putting Claude on the CMF Watch Pro 2: step by step (Mac + Android phone)
 
-This is the detailed procedure for putting the Claude build on a real watch.
-Read it to the end **before** you start. The important thing to know up front:
+This replaces the earlier plan, which flashed a whole patched firmware (`build/claude.bin`) through Gadgetbridge.
+That route needed an authkey Gadgetbridge could not get, hooks for an older build, and a reflash for every change.
+The route below uses [cmf-watch-sdk](https://github.com/fmctools/cmf-watch-sdk):
 
-> **There is no one-click way to flash custom firmware to this watch yet.**
-> The official CMF / Nothing X app only accepts firmware that Nothing has
-> signed, and the watch's own Bluetooth update channel requires an
-> authenticated, encrypted session that only the official app knows how to set
-> up. So the real work is *getting an upload path that the watch will accept*.
-> Everything below is about that.
+1. **Once:** the watch gets the SDK's firmware. It is your stock `1.0.0.73` with a small stub added, and the
+   **App Loader** goes on its storage. All stock features stay, and so do your settings and health data.
+2. **Then, as often as you like:** the Claude app (`claude.wp2app`, about 64 KB) installs into the loader over
+   Bluetooth from the Mac. Updating or removing it never touches the firmware.
+3. **To use it:** the bridge on your Mac (`claude-watch run`) connects the app to Claude.
 
-The firmware itself is ready and checked (see `flash-safety.md`): `build/claude.bin`
-is byte-for-byte stock except 19 bytes of the app, it boots cleanly in the
-emulator, and it passes the full feature suite. The blocker is the delivery, not
-the image.
+Your watch qualifies: model D398 (board JX402) on firmware 1.0.0.73, the exact build the SDK's addresses are for.
+
+> **Ground rules.** Nothing in this guide writes to the watch until a step says so, and every writing step is marked
+> ✍️. Do them yourself, when you are ready. Never post your pairing key, `claude.wp2app`, the watch's Bluetooth
+> address or `~/.cache/wp2apps/sessions.json` anywhere: they are what lets someone talk to your watch.
 
 ---
 
-## Part A — Pre-flight (do this regardless of path)
+## Part A: Before you start (nothing touches the watch)
 
-These steps don't touch the watch. Do all of them first.
+**A1. Charge** the watch to 60 % or more, and keep it on the charger during the firmware update (Part C).
 
-### A1. Confirm the watch's current firmware version
+**A2. Know your way back.** Part G covers removal and rollback. The firmware update is staged: the watch keeps
+running the old firmware until the new one is fully received and checked. In the SDK's own test on a real watch, a
+failed update left it booting stock (`docs/ota.md` in the SDK). More in [flash-safety.md](flash-safety.md).
 
-On your phone, in the **Nothing X** (or CMF Watch) app:
-**Devices → your Watch Pro 2 → About / Firmware**. Write the version down.
+**A3. Sync Nothing X** once, so your health data is on the phone before anything changes.
 
-Why: the repo was built against **`1.00_2408181820`**. If your watch reports a
-*newer* build, the Claude patch's hook addresses may have moved, and flashing it
-could land on the wrong code. If it's newer, tell me the version and I'll re-check
-the patch against it before you flash anything.
+---
 
-### A2. Back up the stock firmware (your rollback image)
-
-You already have `original.bin` in the repo — that is the official
-`1.00_2408181820` package, and it's your rollback image. Keep a copy somewhere
-off this machine (the container is wiped between sessions). If your watch is on a
-different version, also get *that* version's official package if you can, so you
-can roll back to exactly what you have now.
-
-### A3. Verify the candidate image one more time
+## Part B: Set up the Mac (15 minutes, nothing touches the watch)
 
 ```bash
-cd cmf-watch-firmware
-python3 tools/actfw.py verify build/claude.bin --ref original.bin   # must PASS
-python3 emulator/leopard_emu.py build/claude.bin --expect "Booting Zephyr OS"
-pytest emulator/tests -n 4 --firmware build/claude.bin               # must pass
+xcode-select --install                     # git, make, compilers (skip if already installed)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh      # Rust; open a new terminal after
+rustup target add thumbv7em-none-eabi      # the watch's CPU
+rustup component add llvm-tools
+brew install uv resvg                      # Python tooling, icon renderer (Homebrew: https://brew.sh)
+
+git clone -b claude/determined-meitner-lhjrfv https://github.com/priyankt3i/cmf-watch-firmware.git
+cd cmf-watch-firmware/claude-watch
+make sdk                                   # fetches cmf-watch-sdk at the tested commit
+make test                                  # expect: 24 app tests and 34 bridge tests passing
 ```
 
-All three must pass. `verify --ref` also enforces that no partition grew past its
-stock size, so a modified image can't spill into the next partition.
+**B1. Try it in the simulator first** (two terminals, both in `claude-watch/`):
 
-### A4. Charge the watch to 60%+ and keep it on the charger during the flash
+```bash
+make sim                                                               # terminal 1: the watch app in a window
+cd bridge && uv run claude-watch run --sim 7600 --dev-key --backend echo   # terminal 2: the bridge, canned answers
+```
 
-A flash interrupted by a dead battery is the single most likely way to brick it.
+The window should go from "Looking for your Mac" to "Ready (dev key, not private)". Click a prompt (the mouse is
+your finger, the scroll wheel is the crown, Esc is the side button).
 
----
+**B2. Sign in to Claude** (a Claude Console account, separate from claude.ai) and create the agent:
 
-## Part B — Choosing a flash path
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+cd bridge && uv run claude-watch setup
+```
 
-Three ways to get the image onto the watch. They are **not** equally easy.
-
-| Path | What it needs | Risk | Reversible without opening the watch? |
-|---|---|---|---|
-| **B1. Gadgetbridge (BLE)** | A locally-built, modified Gadgetbridge APK | Low–medium | Yes (re-flash stock the same way) |
-| **B2. Custom flasher app (BLE)** | Re-implementing CMF's pairing + session crypto | Medium, lots of work | Yes |
-| **B3. Hardware (ADFU / USB / SWD)** | Opening the watch, a USB/UART or SWD probe | Higher (physical) | Yes, and it's the recovery path if B1/B2 brick it |
-
-**Recommended: B1 (Gadgetbridge).** Gadgetbridge has already reverse-engineered
-CMF's Bluetooth pairing and authentication, which is the hard part. Its CMF
-firmware-update code exists but is **disabled** in release builds, so you build a
-version with it enabled. B2 is the same work from scratch and isn't worth it. B3
-is your safety net, not your first move.
-
-Why not the official app: it validates a Nothing signature on the package and
-rejects anything else, so `build/claude.bin` won't install through it. There's no
-flag to turn that off.
+`setup` prints `agent agent_… version 1`. Run the simulator again without `--backend echo` to talk to real Claude.
+What it costs and keeps: [../claude-watch/README.md](../claude-watch/README.md), "Claude: Managed Agents".
 
 ---
 
-## Part C — Path B1: flashing with Gadgetbridge (recommended)
+## Part C: The SDK firmware and App Loader (once)
 
-> Status: this is the documented community route, but **I have not run it against
-> a real watch** — I don't have the hardware. Treat C5 (the actual flash) as the
-> first *unproven* step and stop at the first thing that doesn't match.
+Two ways in. Use the first unless you have a reason not to.
 
-### C1. Un-pair the official app first
+### C1. Through FMC (recommended)
 
-Gadgetbridge and Nothing X can't both own the Bluetooth connection. In Nothing X,
-remove / forget the watch (or at least turn Bluetooth off for that app). You can
-re-pair the official app later to roll back.
+The SDK publishes its firmware and the App Loader on the **FMC store, https://fmc.tools** (its firmware shelf), and
+installs them with its **FMC Companion** app on the phone. These are the builds its owner checks before release.
+I couldn't open fmc.tools from my environment, so I can't describe its screens. Follow its instructions for the
+**Watch Pro 2**:
 
-### C2. Install Gadgetbridge and confirm your watch is supported
+1. ✍️ Install the **patched firmware** for the Watch Pro 2 (from stock 1.0.0.73). Keep the watch on the charger and
+   the phone next to it until the watch restarts.
+2. ✍️ Install the **App Loader**.
 
-Install Gadgetbridge (the main build, from its F-Droid repo or Codeberg). Pair the
-watch in Gadgetbridge. Confirm it connects and syncs (steps, time). Gadgetbridge
-lists the Watch Pro 2 as supported for day-to-day sync; firmware update is the
-part that's switched off.
+### C2. Build it yourself on the Mac (advanced)
 
-### C3. Build a Gadgetbridge APK with CMF firmware update enabled
+Needed only without FMC. It takes the SDK's developer setup: a `cmf-watch-utils` checkout with the stock image
+(`JX402_V1.0.0.73.bin`), `make fw-ota` in the SDK, then its OTA client with a fresh bind. Follow the SDK's
+`docs/ota.md` ("Real watch") and `README.md` exactly. Two warnings from it: turn the phone's Bluetooth **off** during
+the update, and a stale authkey makes the watch reboot without updating (it comes back on stock; bind again and
+retry). A fresh bind from the Mac may also mean pairing Nothing X again afterwards.
 
-The firmware-install handler for CMF watches is disabled because Gadgetbridge
-can't read the version string out of an arbitrary firmware file and refuses to
-flash without a version check. You enable it in a local build:
+### C3. Check (both ways)
 
-1. Clone Gadgetbridge's source (Codeberg: `Freeyourgadget/Gadgetbridge`).
-2. Find the CMF Watch Pro device code under
-   `app/src/main/java/.../service/devices/cmfwatchpro/` and the coordinator under
-   `.../devices/cmfwatchpro/`.
-3. In the firmware-install handler, the version check / "disabled" guard is the
-   bit to change. The upstream note says it "requires the firmware version to be
-   changed manually in the code" — i.e. hard-code the version so it stops
-   refusing. Our package's version name is **`1.00_2408181820`** (in `ota.xml`).
-4. Build the debug APK and install it.
-
-I couldn't fetch the exact file/line from here (the container's network blocks
-Codeberg). When you're ready, allow `codeberg.org` for this session and I'll pull
-the exact handler, tell you the precise lines to change, and confirm whether the
-coordinator even wires firmware-update up for the Pro **2** (model D398) versus
-the original Watch Pro — that's worth checking before you build.
-
-### C4. Point Gadgetbridge at `build/claude.bin`
-
-Copy `build/claude.bin` to the phone. In Gadgetbridge, use the firmware/file
-install action and pick it. Gadgetbridge recognises the Nothing/CMF OTA container
-and sends it over the watch's update channel, handling the pairing/session crypto
-for you (that's the whole reason to use it).
-
-### C5. Flash and watch the progress
-
-- Keep the watch on the charger and the phone close.
-- The watch shows an update/progress UI. **Do not** touch either device until it
-  finishes and reboots on its own.
-- The firmware is staged to a temporary area, verified, then copied over the app,
-  and the watch reboots. If power is lost mid-copy, the next boot resumes from the
-  staged copy (see `flash-safety.md`, "What protects the watch").
-
-### C6. Verify the Claude build is running
-
-After it reboots to the watch face:
-
-- Everything should look and work exactly as before (that's by design — only a
-  long-press behaviour changed).
-- **Long-press the watch face** (or hold the side button ~0.5–2 s on the face):
-  it should open the Voice Assistant, which is the hook that will hand over to
-  Claude on the phone. On stock, a long-press opens the face picker instead — so
-  the face picker *not* appearing, and Voice Assistant appearing, is your proof
-  the patch is live.
+- **Settings → About** shows the version as `1.0.0.73-fmc` (or another `-name`): the stub is in.
+- **Apps** (the list style) has a **Custom Apps** row first. Tapping it opens the loader's menu, empty for now.
+- Your watch face, notifications, health data and settings are as before.
 
 ---
 
-## Part D — Rolling back to stock
+## Part D: Build and install the Claude app
 
-Same path, stock image:
+**D1. Make your pairing key and build the app with it** (nothing touches the watch):
 
-1. In Gadgetbridge, install **`original.bin`** the same way you installed the
-   Claude build. The stock OTA accepts an equal-or-older version (the firmware
-   runs its update service with version-control off), so this is allowed.
-2. Reboot; long-press the face — the **face picker** should come back, confirming
-   stock behaviour.
-3. If you want the official app back, re-pair Nothing X. If it offers its own
-   official update, that also replaces the app.
+```bash
+cd bridge && uv run claude-watch keygen && cd ..    # once: ~/.config/claude-watch/key
+make build                                          # target/claude.wp2app, about 64 KB, with your key inside
+```
 
-Your settings, pairing data, downloaded watch faces and health history are **not**
-touched by any of this — the update only writes the app and its resources, never
-the data partitions (see `flash-safety.md`, point 1).
+**D2. Free the watch from the phone.** The watch talks to one Bluetooth host at a time. Turn the **phone's Bluetooth
+off** (or disconnect the watch in Nothing X).
 
----
+**D3. Find the watch from the Mac.** Allow Terminal to use Bluetooth if macOS asks.
 
-## Part E — If the watch won't boot (recovery)
+```bash
+make scan          # lists CMF watches nearby with an address; on macOS a UUID like 1A2B3C4D-…
+```
 
-This is why B3 exists. If a flash leaves the watch stuck:
+Keep that address to yourself. Below it is `<ADDRESS>`.
 
-1. **Try re-flashing** first. A staged, interrupted copy usually resumes or can be
-   re-sent over BLE if the watch still reaches its update service.
-2. If BLE is dead, the recovery is **hardware ADFU / USB download mode or SWD**.
-   The boot ROM has USB/UART download launchers, and SWD is available on pads that
-   share the UART0 lines. Both need the back of the watch open and a probe. We
-   don't yet know CMF's exact ADFU entry (which pads, which key combo) — that's an
-   open item, and I'd want it pinned down *before* a first flash, not after.
+**D4. ✍️ Install.** The watch should be on its face (not inside an app):
 
-Because the hardware recovery path is still unverified on this specific watch,
-**the honest risk statement is: a bad flash could require opening the watch to
-recover, and we haven't proven that recovery yet.** You said this isn't your only
-watch — good, because that's the right stance until B1 is proven once.
+```bash
+make install ADDRESS=<ADDRESS>        # prints {"installed": "0"} (the slot number)
+```
+
+The watch shows the stock **"Paired"** popup: close it with the side button. If a later `make scan` finds nothing,
+macOS is still holding the watch: toggle the Mac's Bluetooth off and on.
+
+**D5. Check:** Apps → Custom Apps → a **Claude** row with an orange speech-bubble icon.
 
 ---
 
-## What I'd suggest as the actual next move
+## Part E: Use it
 
-1. **You:** get me the firmware version from A1. If it's not `1.00_2408181820`,
-   I re-check the patch before anything else.
-2. **Me (with `codeberg.org` allowed for a session):** pull Gadgetbridge's CMF
-   firmware-install code, confirm it covers the Pro 2 (D398), and write out the
-   exact lines to change in C3 — or tell you if it doesn't support the Pro 2 and
-   B3 (hardware) is really the only path.
-3. **Then** decide: build the Gadgetbridge APK (C3) and do a *dry run* that sends
-   stock `original.bin` to the watch first — a no-op reflash that proves the whole
-   pipeline works before the Claude build ever goes on. If the stock reflash
-   succeeds and the watch is fine, flashing `build/claude.bin` is the same motion.
+```bash
+cd bridge && uv run claude-watch run --address <ADDRESS>
+```
 
-That dry-run-with-stock step is the single best way to de-risk this: it exercises
-every part of the flash with an image that can't change the watch's behaviour.
+The terminal says `waiting for the watch: open Claude on it`. On the watch: **Apps → Custom Apps → Claude**.
+
+1. The home screen goes from "Looking for your Mac" to **Ready**, and the terminal logs `watch connected`.
+2. Tap a prompt. A spinner shows **Thinking**, then the answer streams in. Scroll with the crown. Follow-ups are
+   at the end, and **Done** goes home. **Stop** works at any point.
+3. If Claude wants to run one of your Shortcuts, the watch buzzes and shows **Allow?** with what exactly. **Deny**
+   or **Allow**. The terminal logs your choice.
+4. **Last answer** brings the previous reply back. **New chat** starts a fresh conversation.
+5. Leave with the crown press or a right swipe. Ctrl-C in the terminal stops the bridge. Then turn the phone's
+   Bluetooth back on for Nothing X.
+
+**Quick access**, instead of going through Apps every time:
+
+- ✍️ Long press the Claude row in Custom Apps, then **Add page**: Claude sits one swipe from the watch face.
+- If your Settings has a **Double press** row (newer stubs): pick Claude there, and a double press of the side button
+  opens it from anywhere.
+
+**Your prompts:** edit `~/.config/claude-watch/config.json` (up to 8), then restart `claude-watch run`.
+
+---
+
+## Part F: If something is off
+
+| What you see | What to do |
+|---|---|
+| "Looking for your Mac" stays | Is `claude-watch run --address` running with the right address? Is the phone's Bluetooth off? |
+| "Key mismatch: rebuild the app" | The app was built with another key: `make build`, then `make install ADDRESS=…` |
+| "Mac here, Claude unreachable" | The bridge can't reach Claude: check the terminal; `ant auth login`, network |
+| "Mac offline" | The bridge stopped or lost the watch: start `claude-watch run` again |
+| "Something went wrong" + a reason | Claude's turn failed (the reason says why); tap a prompt to try again |
+| `make install` says BUSY | Close Claude on the watch (or its page must not be on screen), then again |
+| `make scan` finds nothing | Phone Bluetooth off; Mac Bluetooth off and on; watch not inside an app |
+
+---
+
+## Part G: Undo
+
+- **Remove the Claude app:** ✍️ on the watch, long press its row in Custom Apps, then **Delete**. That removes the
+  app and its data. Everything else stays.
+- **Lost or leaked key:** `claude-watch keygen --force`, `make build`, ✍️ `make install ADDRESS=…`. The old key stops
+  working.
+- **Stock firmware back:** ✍️ through FMC if it offers the stock build, or the same OTA route as C2 with the stock
+  `1.0.0.73` image. The update only writes the firmware's own partitions, so settings, pairing and health data stay
+  ([flash-safety.md](flash-safety.md), "Rolling back").
+- **Claude's side:** sessions stay in the Console until you delete them. The agent and its environment can be
+  archived there too.
+
+---
+
+## Status
+
+- Done and tested here: the watch app (24 unit tests, built for the watch: 63 KB), the bridge (34 tests, including a
+  scripted Managed Agents server), and the two together in the SDK simulator. That run covered connecting, a
+  question, the streamed reply, a follow-up, an approval and Allow, with the dev key and with a freshly made key.
+- Not done yet: anything on a physical watch, and live Claude calls (my environment can't reach the Claude API).
+  The first run on your watch is the real test. Please send me the terminal log if anything looks wrong, but
+  **not** the key or the address.
