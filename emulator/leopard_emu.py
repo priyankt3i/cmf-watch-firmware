@@ -53,6 +53,7 @@ from unicorn.arm_const import *  # noqa: F401,F403
 
 from btc import BTController, INT_TO_BT_CPU, PENDING_FROM_BT_CPU  # noqa: E402
 from de import DisplayEngine  # noqa: E402
+from vglite import VGLite  # noqa: E402
 
 try:
     import numpy as np                  # optional: faster pixel conversion for screenshots
@@ -111,6 +112,7 @@ SDMA_BASE = 0x40078000              # dma2d_lite.h SDMA_Type: CHAN_CTL[n] +0x100
 SDMA_IRQS = {0: 38, 1: 39, 2: 44, 3: 45, 4: 42}     # soc_irq.h IRQ_ID_SDMA0..4
 LCDC_BASE = 0x40064000              # lcdc_leopard.h LCDC_Type
 IRQ_LCD = 43
+SETTLE = 0.02                       # --frames: a screen update is complete after this long without transfers
 LCD_FRAME_S = 0.008                 # QSPI time for one full 466x466 RGB565 frame (~55 MB/s)
 DE_BASE = 0x4006C000                # de_leopard.h DE_Type
 IRQ_DE = 49
@@ -363,6 +365,7 @@ class Leopard:
         self.sdma = SDMA(self)
         self.lcd = LCDC(self)
         self.de = DisplayEngine(self)
+        self.gpu = VGLite(self)
         self.btc = BTController(self)
         self.at(0.001, self._btc_tick)
         self.at(0.1, self._te_tick)
@@ -657,8 +660,12 @@ class Leopard:
             return self._ret(sum(struct.unpack("<%dI" % (len(data) // 4), data)) & 0xFFFFFFFF)
         if name.startswith("nor_"):
             return self._nor(name, r0, r1, r2, r3)
-        if name == "decompress":
-            return self._ret(0xFFFFFFFF)   # not available: callers see an error
+        if name == "decompress":            # (src, dst, compressed size, max size): LZ4 block
+            out = lz4_block_decompress(bytes(m(r0, r2)), r3)
+            if out is None:
+                return self._ret(0xFFFFFFFF)
+            uc.mem_write(r1, out)
+            return self._ret(len(out))
         if name.startswith("gui_"):
             return self._ret(0)            # software blend/rotate: no display modelled
         self.stop("ROM function %s is not emulated (called from %s)" % (name, self.pc_name(self.r(UC_ARM_REG_LR))))
@@ -1029,9 +1036,10 @@ class Leopard:
         if base == GPU_BASE:
             self.regs[addr] = val
             if addr == GPU_BASE + 0x504:          # CMDBUF_SIZE kicks a command buffer
-                # Drawing is not emulated: the buffer "finishes" at once with
-                # the END event (EVENT_END = 0 -> bit 0), like an idle GPU.
+                # The buffer is drawn at once and "finishes" with the END
+                # event (EVENT_END = 0 -> bit 0), like a fast GPU.
                 self.gpu_kicks += 1
+                self.gpu.submit(self.regs.get(GPU_BASE + 0x500, 0), val)
                 self.gpu_intr |= 1
                 if self.regs.get(GPU_BASE + 0x014, 0):
                     self.irq_pending[IRQ_GPU] = True
@@ -1586,7 +1594,7 @@ class Leopard:
                 ", ".join("pin %d %s" % (p, names[t]) for p, t in sorted(pins.items())),
                 self.touch_pin(), self.te_pin(), self.te_count))
         if self.gpu_kicks:
-            print("GPU         : %d command buffers (not drawn)" % self.gpu_kicks)
+            print("GPU         : %d command buffers; %s" % (self.gpu_kicks, self.gpu.summary()))
         if self.sdma.ops:
             print("2D DMA      : %s" % ", ".join("%s x%d" % kv for kv in sorted(self.sdma.ops.items())))
         if self.de.ops:
@@ -1751,6 +1759,7 @@ class LCDC:
         self.frames = self.pixels = 0
         self.cmds = collections.Counter()
         self.on_frame = []                  # callbacks(lcdc) after each frame lands
+        self.last_frame_t = self.burst_t = 0.0
 
     def read(self, reg):
         if reg == 0x48:
@@ -2025,6 +2034,54 @@ class NandStore:
         self.write(off, b"\xff" * n)
 
 
+STATE_MAGIC = b"LEOPARD-STATE-1\n"
+
+
+def state_parts():
+    """The partitions --state keeps: data the firmware writes, never images."""
+    return [p for p in LAYOUT if p[1] == "DATA" and p[7] is None]
+
+
+def save_state(path, layout):
+    """Write the data partitions (NOR slices, written NAND chunks) to PATH."""
+    import json
+    parts, blobs = [], []
+    for name, typ, fid, stor, mir, addr, size, fname in state_parts():
+        if stor == 0:
+            parts.append(dict(name=name, storage=0, addr=addr, size=size))
+            blobs.append(bytes(layout.nor[addr:addr + size]))
+            continue
+        for i in sorted(layout.nand.chunks):
+            start = i * NandStore.CHUNK
+            if addr <= start < addr + size:
+                parts.append(dict(name=name, storage=2, addr=start, size=NandStore.CHUNK))
+                blobs.append(bytes(layout.nand.chunks[i]))
+    head = json.dumps(dict(parts=parts)).encode()
+    with open(path, "wb") as f:
+        f.write(zlib.compress(STATE_MAGIC + struct.pack("<I", len(head)) + head + b"".join(blobs), 6))
+
+
+def load_state(path, layout):
+    import json
+    raw = zlib.decompress(open(path, "rb").read())
+    if not raw.startswith(STATE_MAGIC):
+        raise SystemExit("%s is not an emulator state file" % path)
+    p = len(STATE_MAGIC)
+    n = struct.unpack_from("<I", raw, p)[0]
+    head = json.loads(raw[p + 4:p + 4 + n])
+    p += 4 + n
+    keep = {(q[0], q[3]) for q in state_parts()}
+    for part in head["parts"]:
+        data = raw[p:p + part["size"]]
+        p += part["size"]
+        if (part["name"], part["storage"]) not in keep:
+            continue                            # a partition this emulator no longer keeps
+        if part["storage"] == 0:
+            layout.nor[part["addr"]:part["addr"] + len(data)] = data
+        else:
+            layout.nand.write(part["addr"], data)
+
+
 def find_device(image, name, base=FLASH_BASE):
     """Find a Zephyr 2.7 'struct device' by name in a stripped image.
 
@@ -2087,6 +2144,11 @@ LAYOUT = [
     ("fw0_temp",         "TEMP",       254, 2, 0xF, 0x6840000,  0x4C0000,  None),
     ("runtimelog",       "DATA",       250, 2, 0xF, 0x6D00000,  0x100000,  None),
     ("udisk",            "DATA",       40,  2, 0xF, 0x6E00000,  0x7D00000, None),
+    # CMF's own settings store (data_storage_*: settings, user, messages,
+    # health records...).  The app looks it up as file_id 249 on the NAND and
+    # needs 0x158000 bytes; without it every boot falls back to defaults and
+    # runs a factory recover.  The real name and place are not known.
+    ("ux_data",          "DATA",       249, 2, 0xF, 0xEB00000,  0x200000,  None),
 ]
 PART_TYPES = {"RESERVED": 0, "BOOT": 1, "SYSTEM": 2, "RECOVERY": 3, "DATA": 4, "TEMP": 5, "SYS_PARAM": 6}
 
@@ -2150,6 +2212,56 @@ class FlashLayout:
                            0, 0, 0, 0, 0)                       # code_len, res0, dvfs, res1[2]
 
 
+def lz4_block_decompress(src, max_out):
+    """Decode one raw LZ4 block, like LZ4_decompress_safe(); None on bad input.
+
+    The boot ROM's decompress() is this decoder: the SDK's PC simulator calls
+    LZ4_decompress_safe() with the same arguments in its place
+    (res_manager_api.c), for compressed bitmaps such as the boot logo.
+    """
+    out = bytearray()
+    i, n = 0, len(src)
+    try:
+        while i < n:
+            token = src[i]
+            i += 1
+            lit = token >> 4
+            if lit == 15:
+                while True:
+                    b = src[i]
+                    i += 1
+                    lit += b
+                    if b != 255:
+                        break
+            out += src[i:i + lit]
+            i += lit
+            if i >= n:                      # the last sequence is literals only
+                break
+            off = src[i] | src[i + 1] << 8
+            i += 2
+            ml = token & 15
+            if ml == 15:
+                while True:
+                    b = src[i]
+                    i += 1
+                    ml += b
+                    if b != 255:
+                        break
+            ml += 4
+            if off == 0 or off > len(out):
+                return None
+            start = len(out) - off
+            if off >= ml:
+                out += out[start:start + ml]
+            else:                           # overlapping copy repeats the last off bytes
+                out += (out[start:] * (ml // off + 1))[:ml]
+            if len(out) > max_out:
+                return None
+    except IndexError:
+        return None
+    return bytes(out) if len(out) <= max_out else None
+
+
 def empty_sdfs():
     """An SDFS image with no files: just the 'sdfs.bin' directory header
     (name, entry count, total size, reserved, directory checksum, checksum)."""
@@ -2208,6 +2320,13 @@ def main():
     ap.add_argument("--frame-gap", type=float, default=0.25, metavar="S")
     ap.add_argument("--max-boots", type=int, default=3,
                     help="follow up to this many reboots (flash contents are kept, like a real reset)")
+    ap.add_argument("--state", metavar="FILE",
+                    help="keep the watch's data partitions (settings, NVRAM, user data) in FILE: "
+                         "loaded at the start if it exists, saved at the end. Firmware images are "
+                         "never taken from it, so it survives a firmware change.")
+    ap.add_argument("--poke", action="append", default=[], metavar="ADDR=VAL[@T]",
+                    help="write VAL to RAM address ADDR T seconds (default 0.5) into every boot: "
+                         "one byte if VAL < 256, else a 32-bit word. Repeatable.")
     a = ap.parse_args()
     files, syms = load_firmware(a.image), Symbols(a.elf)
     touches = []
@@ -2217,22 +2336,52 @@ def main():
         touches.append((float(parts[0]), x, y, float(parts[2]) if len(parts) > 2 else 0.1))
     if a.frames:
         os.makedirs(a.frames, exist_ok=True)
-    layout, rtc, t_base, last = None, {}, 0.0, [-1e9]
+    pokes = []
+    for spec in a.poke:
+        what, _, when = spec.partition("@")
+        addr, val = (int(v, 0) for v in what.split("="))
+        pokes.append((float(when) if when else 0.5, addr,
+                      struct.pack("<B" if val < 256 else "<I", val)))
+    layout, rtc, t_base, last = None, {}, 0.0, [-1e9, False]   # last shot, burst pending
+    if a.state and os.path.exists(a.state):
+        layout = FlashLayout(files)
+        load_state(a.state, layout)
+        print("state       : loaded %s" % a.state)
     instr_left, wall_left, console = a.max_instr, a.seconds, b""
     for boot in range(a.max_boots):
         m = Leopard(files, syms, trace_mmio=a.trace_mmio, battery_mv=a.battery_mv, layout=layout, rtc=rtc)
         m.touch_int_pin = a.touch_pin
+        for t, addr, data in pokes:
+            m.at(t, lambda addr=addr, data=data, m=m: m.uc.mem_write(addr, data))
         for t, x, y, hold in touches:           # times are since power-on, across reboots
             if t >= t_base:
                 m.press(t - t_base, x, y, hold)
         if a.frames:
+            # A screen update arrives as a burst of window transfers (often a
+            # dozen tiles), so save each picture once its burst is over: when
+            # no transfer has landed for SETTLE seconds.
+            def save(lcd, m=m, base=t_base, final=False):
+                if not last[1]:
+                    return
+                if not final and m.vtime() - lcd.last_frame_t < SETTLE * 0.99:
+                    m.at(lcd.last_frame_t + SETTLE, lambda: save(lcd))
+                    return
+                lcd.save(os.path.join(a.frames, "frame_%07.3fs.png" % (lcd.burst_t + base)))
+                last[1] = False
+
             def snap(lcd, m=m, base=t_base):
+                lcd.last_frame_t = m.vtime()
+                if last[1]:
+                    return
                 if base + m.vtime() - last[0] >= a.frame_gap:
-                    last[0] = base + m.vtime()
-                    lcd.save(os.path.join(a.frames, "frame_%07.3fs.png" % last[0]))
+                    last[0], last[1] = base + m.vtime(), True
+                    lcd.burst_t = m.vtime()
+                    m.at(m.vtime() + SETTLE, lambda: save(lcd))
             m.lcd.on_frame.append(snap)
         t0 = time.time()
         ok = m.run(instr_left, wall_left)
+        if a.frames:
+            save(m.lcd, final=True)             # a burst still settling when the run ended
         instr_left -= m.instr
         wall_left -= time.time() - t0
         console += m.console["UART0"]
@@ -2249,6 +2398,10 @@ def main():
     m.report(ok)
     if boot:
         print("boots       : %d (the report above covers the last one)" % (boot + 1))
+    if a.state:
+        m.layout.nor[:] = bytes(m.nor)
+        save_state(a.state, m.layout)
+        print("state       : saved %s" % a.state)
     if a.screen:
         m.lcd.save(a.screen)
         print("screen      : %s" % a.screen)
