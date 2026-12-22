@@ -28,6 +28,14 @@ def test_button_hold_on_face_opens_claude(watch, expect_screen, hold):
     watch.wait_shown(W.FACE)
 
 
+@pytest.mark.xfail(strict=True, reason="the button-hold patch jumps straight to Voice Assistant, "
+                   "past the buzz the long-press path gives")
+def test_button_hold_buzzes_like_long_press(watch):
+    watch.press_button(hold=1.0)
+    watch.wait_shown(W.VOICE_ASSISTANT)
+    assert len(watch.buzzes()) == 1
+
+
 def test_short_press_still_opens_app_list(watch):
     watch.press_button(hold=0.1)
     watch.wait_shown(W.APP_LIST)

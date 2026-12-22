@@ -43,6 +43,7 @@ APPS = {
 QS_DND = (114, 208)             # do not disturb: asks first (W.CONFIRM)
 QS_POWER_SAVING = (240, 208)    # asks first (W.CONFIRM)
 QS_WRIST_RAISE = (368, 208)     # toggles; the button is white while on
+SPO2_MEASURE = (240, 405)       # blood oxygen app: the Measure button
 QS_BRIGHTNESS = (114, 334)
 QS_FLASHLIGHT = (240, 334)      # opens the flashlight app
 QS_SETTINGS = (368, 334)        # opens settings

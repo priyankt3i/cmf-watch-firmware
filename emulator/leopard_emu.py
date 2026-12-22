@@ -53,6 +53,7 @@ from unicorn.arm_const import *  # noqa: F401,F403
 
 from btc import BTController, INT_TO_BT_CPU, PENDING_FROM_BT_CPU  # noqa: E402
 from de import DisplayEngine  # noqa: E402
+import sensors  # noqa: E402
 from vglite import VGLite  # noqa: E402
 
 try:
@@ -90,6 +91,7 @@ EARLY_STOP_INSTR = 200         # virtual instructions charged for a chunk cut sh
 STEP_WINDOW = 64               # instructions single-stepped while an exception is masked
 CPU_HZ = 32_000_000            # timer clock (HOSC) per CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC
 INSTR_PER_TIMER_TICK = 1       # 1 instruction == 1 timer cycle (coarse, deterministic)
+CMU_TIMER0CLK = 0x40001040     # clock source of TIMERn at +4n
 
 UART_BASES = {0x40038000: "UART0", 0x4003C000: "UART1", 0x40040000: "UART2"}
 TIMER_BASE = 0x4000C100
@@ -113,6 +115,8 @@ ONOFF_LONG_S = 1.0                  # hardware long-press pending (only used whe
 IRQ_PMU = 52
 MT3511_STEP = 24                    # crown motion counts per notch (the stock driver reports at > 19)
 I2C_BASES = {0x40044000: 18, 0x40048000: 19, 0x4004C000: 25, 0x40074000: 26}   # base -> IRQ
+I2CMT_BASES = {0x40088000: (62, 0), 0x4008C000: (63, 1)}    # base -> (IRQ, bus id), i2cmt_leopard.c
+PWM_BASE = 0x40060000               # soc_regs.h PWM_REG_BASE: channel n at +0x100n (pwm_acts.c)
 GPIO_BASE = 0x40068000              # soc_gpio.h: CTL(n) +4n, ODAT +0x200, BSR +0x210, BRR +0x220, IDAT +0x230, IRQ_PD +0x240
 IRQ_GPIO = 37
 LCD_W = LCD_H = 466
@@ -223,7 +227,7 @@ class Symbols:
 # ---------------------------------------------------------------------------
 
 class Timer:
-    IRQS = [2, 3, 4, 5]
+    IRQS = [2, 3, 4, 5, 6, 10]                  # TIMER0..TIMER5 (soc_irq.h)
 
     def __init__(self, idx, m):
         self.idx, self.m = idx, m
@@ -242,8 +246,36 @@ class Timer:
     def up(self):
         return bool(self.ctl & (1 << 11))
 
+    # CMU_TIMERnCLK picks the counting clock: 0 the 32 MHz crystal (HOSC),
+    # 1 HOSC/32 = 1 MHz (i2cmt_lark.c; TIMER4, the heart-rate driver's clock
+    # check), 4 the 32 kHz RC oscillator, which the firmware switches to before
+    # it sleeps (acts_timer.c) and which TIMER3 uses to pace the accelerometer.
+    # The firmware takes the RC oscillator to run at 32768 Hz (its calibration
+    # reads 0 here and it falls back to that).
+    CLOCKS = {0: CPU_HZ, 1: CPU_HZ // 32, 4: 32_768}
+
+    def rate(self):
+        return self.CLOCKS.get(self.m.regs.get(CMU_TIMER0CLK + 4 * self.idx, 0) & 7, CPU_HZ)
+
     def elapsed(self):
-        return (self.m.instr - self.base_instr) // INSTR_PER_TIMER_TICK
+        n = (self.m.instr - self.base_instr) // INSTR_PER_TIMER_TICK
+        rate = self.rate()
+        return n if rate == CPU_HZ else n * rate // CPU_HZ
+
+    def to_instr(self, ticks):
+        """Instruction ticks until the counter has moved on by ticks."""
+        rate = self.rate()
+        if rate == CPU_HZ:
+            return ticks
+        done = (self.m.instr - self.base_instr) // INSTR_PER_TIMER_TICK
+        need = -(-(self.elapsed() + ticks) * CPU_HZ // rate)
+        return max(0, need - done)
+
+    def set_clock(self, v):
+        """CMU_TIMERnCLK is about to change: keep the count, restart the base."""
+        if self.running:
+            self.base_cnt = self.cnt()
+            self.base_instr = self.m.instr
 
     def cnt(self):
         if not self.running:
@@ -288,8 +320,8 @@ class Timer:
         c = self.cnt()
         if self.up:
             d = (self.val - c) & 0xFFFFFFFF
-            return d if d < 0x80000000 else None
-        return c
+            return self.to_instr(d) if d < 0x80000000 else None
+        return self.to_instr(c)
 
     def update(self):
         if not self.running:
@@ -382,6 +414,15 @@ class Leopard:
         self.te_int_pin = None
         self.te_count = 0
         self.sdma = SDMA(self)
+        self.pwm = PWM(self)
+        # The sensor buses (I2CMT0/1) and the sensors on them.
+        self.i2cmt = {b: sensors.I2CMT(self, b, irq, bus) for b, (irq, bus) in I2CMT_BASES.items()}
+        self.i2cmt_bus = {c.bus: c for c in self.i2cmt.values()}
+        self.accel = sensors.STK8321(self, self.i2cmt_bus[1])
+        self.i2cmt_bus[1].devices[self.accel.addr] = self.accel
+        self.ppi = sensors.PPI(self)
+        self.hr = sensors.VC9202(self, self.i2cmt_bus[0])
+        self.i2cmt_bus[0].devices[self.hr.addr] = self.hr
         self.jpeg = JPEGDecoder(self)
         self.lcd = LCDC(self)
         self.de = DisplayEngine(self)
@@ -421,7 +462,7 @@ class Leopard:
         self.exc_counts = collections.Counter()
 
         # timers (see Timer class)
-        self.timers = [Timer(i, self) for i in range(4)]
+        self.timers = [Timer(i, self) for i in range(len(Timer.IRQS))]
         # The bootloader leaves Timer2 running as the free cycle counter
         # (bootloader/drivers/timer/acts_timer.c); early k_busy_wait() needs it.
         self.timers[2].write_val(0xFFFFFFFF)
@@ -962,6 +1003,8 @@ class Leopard:
             return self.gpio_pd[(addr - GPIO_BASE - 0x240) // 4]
         if SDMA_BASE <= addr < SDMA_BASE + 0xD0C:
             return self.sdma.read(addr - SDMA_BASE)
+        if base in self.i2cmt:
+            return self.i2cmt[base].read(addr - base)
         if addr == SYSTEM_SET_SVCC:
             return self.regs.get(addr, 0) & ~ONOFF_PRES | (ONOFF_PRES if self.onoff_down else 0)
         if addr == WAKE_PD_SVCC:
@@ -986,8 +1029,8 @@ class Leopard:
                 return (1 << 10) | (1 << 5)
             if reg == 0x04:
                 return 0
-        # Timers 0..3 at 0x4000C100 + 0x20*i
-        if TIMER_BASE <= addr < TIMER_BASE + 0x80:
+        # Timers 0..5 at 0x4000C100 + 0x20*i
+        if TIMER_BASE <= addr < TIMER_BASE + 0x20 * len(self.timers):
             t, reg = self.timers[(addr - TIMER_BASE) // 0x20], (addr - TIMER_BASE) % 0x20
             if reg == 0x00:
                 t.update()
@@ -1042,6 +1085,13 @@ class Leopard:
         if SDMA_BASE <= addr < SDMA_BASE + 0xD0C:
             self.sdma.write(addr - SDMA_BASE, val)
             return
+        if base in self.i2cmt:
+            self.i2cmt[base].write(addr - base, val)
+            return
+        if PWM_BASE <= addr < PWM_BASE + 0xF00:
+            self.regs[addr] = val
+            self.pwm.write(addr - PWM_BASE, val)
+            return
         if addr == WD_CTL and val == 0x5F:          # sys_pm_reboot(): watchdog reset, now
             self.regs[addr] = val
             self.reboot = self.regs.get(RTC_REG_BASE + 0x3C, 0) & 0xFFFF
@@ -1074,7 +1124,14 @@ class Leopard:
                 if self.regs.get(GPU_BASE + 0x014, 0):
                     self.irq_pending[IRQ_GPU] = True
             return
-        if TIMER_BASE <= addr < TIMER_BASE + 0x80:
+        if CMU_TIMER0CLK <= addr < CMU_TIMER0CLK + 4 * len(self.timers):
+            t = self.timers[(addr - CMU_TIMER0CLK) // 4]
+            t.set_clock(val)
+            self.regs[addr] = val
+            t.last = t.cnt()
+            self.ppi.rearm()
+            return
+        if TIMER_BASE <= addr < TIMER_BASE + 0x20 * len(self.timers):
             t, reg = self.timers[(addr - TIMER_BASE) // 0x20], (addr - TIMER_BASE) % 0x20
             if reg == 0x00:
                 t.write_ctl(val)
@@ -1082,6 +1139,11 @@ class Leopard:
                 t.write_val(val)
             elif reg == 0x08:
                 t.set_cnt(val)
+            self.ppi.rearm()
+            return
+        if sensors.WIC_BASE <= addr < sensors.WIC_BASE + 0x40:
+            self.regs[addr] = val
+            self.ppi.write(addr - sensors.WIC_BASE, val)
             return
         if DMA_BASE <= addr < DMA_BASE + 0x100 * (DMA_CHANNELS + 1):
             if addr == DMA_BASE:
@@ -1144,8 +1206,10 @@ class Leopard:
         if self.te_int_pin is not None:
             return self.te_int_pin
         # The panel driver arms TE long before any other rising-edge line
-        # (sensors, charger), so lock onto the first one seen.
-        rising = [p for p, t in self.gpio_irq_pins().items() if t in (0, 3) and p != self.touch_pin()]
+        # (sensors, charger), so lock onto the first one seen. The heart-rate
+        # sensor's INT is rising-edge too: leave it out by name.
+        rising = [p for p, t in self.gpio_irq_pins().items()
+                  if t in (0, 3) and p not in (self.touch_pin(), sensors.VC9202.INT_PIN)]
         if len(rising) == 1:
             self.te_int_pin = rising[0]
         return self.te_int_pin
@@ -1446,14 +1510,21 @@ class Leopard:
         use_psp = (not handler) and bool(control & 2)
         sp = self.r(UC_ARM_REG_PSP if use_psp else UC_ARM_REG_MSP)
         xpsr = self.r(UC_ARM_REG_XPSR)
+        # CONTROL.FPCA: the interrupted code has live FPU state. Push the
+        # extended frame (s0-s15, FPSCR) and say so in EXC_RETURN bit 4, which
+        # is what tells Zephyr's PendSV to save s16-s31 on a context switch.
+        fpca = bool(control & 4)
+        size = 0x68 if fpca else 0x20
         align = sp & 4
-        sp = (sp - 32) & ~7
+        sp = (sp - size) & ~7
         if align:
             xpsr |= 1 << 9
         frame = [self.r(UC_ARM_REG_R0), self.r(UC_ARM_REG_R1), self.r(UC_ARM_REG_R2),
                  self.r(UC_ARM_REG_R3), self.r(UC_ARM_REG_R12), self.r(UC_ARM_REG_LR),
                  ret_pc & ~1, (xpsr | (1 << 24)) & ~0x1FF | (self.active[-1] if self.active else 0)]
-        uc.mem_write(sp, struct.pack("<8I", *frame))
+        if fpca:
+            frame += [self.r(UC_ARM_REG_S0 + i) for i in range(16)] + [self.r(UC_ARM_REG_FPSCR), 0]
+        uc.mem_write(sp, struct.pack("<%dI" % len(frame), *frame))
         if use_psp:
             self.w(UC_ARM_REG_PSP, sp)
         else:
@@ -1464,15 +1535,18 @@ class Leopard:
             exc_ret = 0xFFFFFFFD
         else:
             exc_ret = 0xFFFFFFF9
+        if fpca:
+            exc_ret &= ~0x10
         self.active.append(exc)
         if exc == EXC_PENDSV:
             self.pendsv_pending = False
         elif exc >= 16:
             self.irq_pending[exc - 16] = False
         # Enter handler mode on MSP. Clear SPSEL while still in thread mode so
-        # QEMU swaps its banked stack pointers, then set IPSR.
-        if use_psp:
-            self.w(UC_ARM_REG_CONTROL, control & ~2)
+        # QEMU swaps its banked stack pointers, then set IPSR. The handler
+        # starts with no FPU context of its own (FPCA clear).
+        if use_psp or fpca:
+            self.w(UC_ARM_REG_CONTROL, control & ~(2 if use_psp else 0) & ~4)
         # handler starts with clean flags and no IT state
         self.w(UC_ARM_REG_XPSR, (1 << 24) | exc)
         self.w(UC_ARM_REG_LR, exc_ret)
@@ -1491,7 +1565,13 @@ class Leopard:
         use_psp = to_thread and bool(exc_ret & 4)
         sp = self.r(UC_ARM_REG_PSP if use_psp else UC_ARM_REG_MSP)
         r0, r1, r2, r3, r12, lr, pc, xpsr = struct.unpack("<8I", self.uc.mem_read(sp, 32))
-        sp += 32
+        extended = not exc_ret & 0x10
+        if extended:
+            fp = struct.unpack("<17I", self.uc.mem_read(sp + 32, 68))
+            for i in range(16):
+                self.w(UC_ARM_REG_S0 + i, fp[i])
+            self.w(UC_ARM_REG_FPSCR, fp[16])
+        sp += 0x68 if extended else 0x20
         if xpsr & (1 << 9):
             sp += 4
         if use_psp:
@@ -1502,8 +1582,9 @@ class Leopard:
         # select PSP through CONTROL so the banked SPs swap.
         # restore flags, GE and IT/ICI state of the interrupted code
         self.w(UC_ARM_REG_XPSR, (xpsr & ~0x3FF & ~(1 << 9)) | (1 << 24) | (0 if to_thread else (xpsr & 0x1FF)))
-        if use_psp:
-            self.w(UC_ARM_REG_CONTROL, self.r(UC_ARM_REG_CONTROL) | 2)
+        # CONTROL.FPCA = NOT EXC_RETURN[4]
+        ctl = self.r(UC_ARM_REG_CONTROL) & ~4 | (4 if extended else 0)
+        self.w(UC_ARM_REG_CONTROL, ctl | 2 if use_psp else ctl)
         for reg, v in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
                            UC_ARM_REG_R12, UC_ARM_REG_LR), (r0, r1, r2, r3, r12, lr)):
             self.w(reg, v)
@@ -1749,6 +1830,60 @@ def swap_rb(rgb):
     b = bytearray(rgb)
     b[0::3], b[2::3] = b[2::3], b[0::3]
     return bytes(b)
+
+
+class PWM:
+    """Actions PWM controller (pwm_acts.c). Channel n's registers sit at
+    PWM_BASE + 0x100n: CTRL, C, Q, H, L, DUTYMAX, DUTY. CTRL bits 0-1 are the
+    mode (0 fixed, 1 breath, 2 program), bit 2 active-high, bit 3 enable,
+    bit 4 start. Nothing is generated: the model records when each channel
+    starts and stops, which is all a test can see of the vibration motor.
+    """
+    EN_START = 0x18
+
+    def __init__(self, m):
+        self.m = m
+        self.running = {}           # channel -> (start time, duty 0..1, mode)
+        self.events = []            # (time, channel, "on"|"off", duty 0..1, mode)
+
+    def write(self, off, val):
+        chan, reg = divmod(off, 0x100)
+        if reg != 0:
+            return
+        now = self.m.vtime()
+        on = val & self.EN_START == self.EN_START
+        if on:
+            base = PWM_BASE + chan * 0x100
+            dmax = self.m.regs.get(base + 0x14, 0) & 0xFFFF
+            duty = (self.m.regs.get(base + 0x18, 0) & 0xFFFF) / dmax if dmax else 0.0
+            if not val & 4:                          # active low: the line is high for the rest
+                duty = 1.0 - duty
+            mode = val & 3
+            if chan not in self.running:
+                self.events.append((now, chan, "on", duty, mode))
+            self.running[chan] = (now, duty, mode)
+        elif chan in self.running and not val & 0x8:
+            _, duty, mode = self.running.pop(chan)
+            # pin_set() writes CTRL = 0 and then CTRL |= EN | START in one call:
+            # a restart, not an off and an on. Record the off when it lasts.
+            self.events.append((now, chan, "off", duty, mode))
+
+    def pulses(self, chan=None, since=0.0):
+        """Return (channel, start, end or None if still on, duty) for each run,
+        merging an off/on pair at the same instant (a restart) into one run."""
+        runs, open_ = [], {}
+        for t, c, what, duty, _ in self.events:
+            if chan is not None and c != chan:
+                continue
+            if what == "on":
+                if c in open_ and open_[c][2] is not None and t - open_[c][2] < 1e-4:
+                    open_[c][2] = None                # restart: keep the run going
+                    continue
+                open_[c] = [c, t, None, duty]
+                runs.append(open_[c])
+            elif c in open_:
+                open_[c][2] = t
+        return [tuple(r) for r in runs if r[2] is None or r[2] >= since]
 
 
 class SDMA:

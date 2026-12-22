@@ -22,6 +22,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import leopard_emu as L  # noqa: E402
+import sensors  # noqa: E402
 
 try:
     import numpy as np
@@ -47,6 +48,9 @@ POWER_MENU = 62             # side button held 4 s
 CONFIRM = 152               # "turn on ...?" prompt (do not disturb, power saving)
 VOICE_ASSISTANT = 207       # asks the phone's assistant (AT+BVRA); the Claude build's entry point
 LANGUAGE = 164              # first-boot setup: language picker
+NOT_WORN = 21               # "Please wear your watch to measure" (heart rate, off the wrist)
+
+MOTOR_PWM = 0               # the vibration motor's PWM channel (a 61 ms pulse on a long press)
 
 # Console lines that mean the firmware hit a fatal error or an assertion.
 FATAL = re.compile(rb"ZEPHYR FATAL ERROR|ASSERTION FAIL|FATAL error!|system panic!|Kernel panic")
@@ -84,6 +88,8 @@ class Watch:
         self.frames = 0
         self.inputs = []                    # (time, description)
         self._input_mark, self._input_t = 0, 0.0    # console position and time of the last input
+        self._motion = sensors.still()      # the wrist, in harness time: see set_motion
+        self._wrist = (True, 72.0)          # heart-rate sensor: worn, bpm (see wear)
         self._boot(layout, {})
 
     # -- machine ---------------------------------------------------------------
@@ -96,6 +102,12 @@ class Watch:
         m.lcd.on_frame.append(self._on_frame)
         self.m = m
         self.boots += 1
+        self._install_motion()
+        m.hr.wear(*self._wrist)
+
+    def _install_motion(self):
+        tb, motion = self.t_base, self._motion
+        self.m.accel.motion = lambda t: motion(tb + t)
 
     def _on_frame(self, lcd):
         self.last_frame = self.now
@@ -267,6 +279,75 @@ class Watch:
         """Turn the crown steps notches (negative: the other way), gap seconds apart."""
         self.m.scroll(self.m.vtime() + 0.001, steps, gap=gap)
         return self._input("crown %+d" % steps, abs(steps) * gap + 0.05, settle)
+
+    # -- vibration motor ---------------------------------------------------------------
+    def buzzes(self, since=None):
+        """The motor's runs as (start, end, strength 0..1), times in virtual
+        seconds; end is None while it is still running. since defaults to the
+        last input; runs from earlier boots are not kept."""
+        if since is None:
+            since = getattr(self, "_input_t", 0.0)
+        out = []
+        for _, a, b, duty in self.m.pwm.pulses(MOTOR_PWM):
+            a, b = self.t_base + a, None if b is None else self.t_base + b
+            if a >= since - 1e-9:
+                out.append((a, b, duty))
+        return out
+
+    # -- motion (accelerometer) -------------------------------------------------------
+    # Readings in g on the STK8321's axes: +z out of the screen. Lying face up
+    # on a table reads (0, 0, 1); an arm hanging down reads (1, 0, 0) (see
+    # sensors.arm_down). The default is lying still, face up.
+    def set_motion(self, fn):
+        """From now on the wrist moves as fn(t) -> (x, y, z), t in seconds since this call."""
+        t0 = self.now
+        self._motion = lambda t: fn(t - t0)
+        self._install_motion()
+        self.inputs.append((t0, "motion %s" % getattr(fn, "__qualname__", "?")))
+        return self
+
+    def walk(self, seconds, steps_per_min=110):
+        """Walk for this many seconds, arm swinging, then stand with the arm down."""
+        self.set_motion(sensors.walking(steps_per_min))
+        self.run(seconds)
+        self.set_motion(sensors.arm_down())
+        return self
+
+    def raise_wrist(self, duration=0.6):
+        """From arm down, turn the wrist to look at the screen over duration seconds, and hold."""
+        self.set_motion(sensors.wrist_raise(0.0, duration))
+        return self
+
+    def reported_steps(self):
+        """The last step count the firmware logged ("normal step:N"), or None."""
+        found = re.findall(rb"normal step:(\d+)", bytes(self._prior) + self.m.console["UART0"])
+        return int(found[-1]) if found else None
+
+    # -- heart-rate sensor --------------------------------------------------------------
+    # From power-on the watch is worn, with a steady pulse of 72 bpm.
+    def wear(self, bpm=72):
+        """Put the watch on a wrist with a pulse of bpm beats a minute."""
+        self._wrist = (True, float(bpm))
+        self.m.hr.wear(*self._wrist)
+        self.inputs.append((self.now, "wear %g bpm" % bpm))
+        return self
+
+    def take_off(self):
+        """Take the watch off the wrist: the optical sensor sees no skin."""
+        self._wrist = (False, 0.0)
+        self.m.hr.wear(*self._wrist)
+        self.inputs.append((self.now, "take off"))
+        return self
+
+    def reported_heart_rate(self):
+        """The last heart rate the firmware logged ("hb_val--[N]"), or None."""
+        found = re.findall(rb"hb_val--\[(\d+)\]", bytes(self._prior) + self.m.console["UART0"])
+        return int(found[-1]) if found else None
+
+    def reported_spo2(self):
+        """The last blood oxygen the firmware logged ("spo2_val--[N]"), or None."""
+        found = re.findall(rb"spo2_val--\[(\d+)\]", bytes(self._prior) + self.m.console["UART0"])
+        return int(found[-1]) if found else None
 
     # -- screen ----------------------------------------------------------------------
     def settle(self, quiet=0.3, timeout=1.5, step=0.05):

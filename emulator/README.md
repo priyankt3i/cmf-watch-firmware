@@ -107,7 +107,13 @@ print(w.focused_view(), w.display_on, w.log_since(0)[-2000:])
 ```
 
 Inputs: `tap`, `long_press`, `swipe` / `swipe_left|right|up|down`,
-`press_button(hold=)`, `scroll(steps)`, `go_home()`. State: `focused_view()`
+`press_button(hold=)`, `scroll(steps)`, `go_home()`. The wrist:
+`set_motion(fn)` (fn gives the accelerometer's x, y, z in g against seconds;
+`sensors.py` has `still`, `arm_down`, `wrist_raise` and `walking`),
+`walk(seconds, steps_per_min)`, `raise_wrist()`, `wear(bpm)` and `take_off()`;
+the watch starts worn, lying still, with a pulse of 72 bpm. What the firmware
+made of them: `buzzes()` (vibration motor runs), `reported_steps()`,
+`reported_heart_rate()`, `reported_spo2()`. State: `focused_view()`
 and `view_events()` come from the UI manager's console lines, `screen()` is the
 panel as a numpy array (black while the display is off), `wait_for(regex)`
 waits on the console. `run()` follows reboots and raises `WatchError` on a
@@ -134,6 +140,8 @@ pytest emulator/tests --update-golden                 # re-record the screens af
 | `test_navigation.py` | swipes around the face's pages (both ways), quick settings, notifications, long press face picker, button to the app list and back, crown and swipe scrolling of the list, crown on the face |
 | `test_apps.py` | all 25 apps open from the list to their own view and screen, and the button returns to the face |
 | `test_controls.py` | quick-settings wrist raise toggle, do not disturb and power saving prompts, flashlight and settings buttons, stopwatch start and pause, calculator 7 + 8 |
+| `test_motor.py` | the vibration motor: the power-on buzz, the long-press buzz on the face, crown detents in the app list, the power menu, and no buzz for taps, swipes and short presses |
+| `test_sensors.py` | accelerometer and heart-rate sensor: both found at boot, the 25 Hz sample rate, no steps lying still, 40 s of walking counted (74 steps) and shown in Activity, raise to wake from sleep and its quick-settings switch; heart rate measured (72 bpm) and following the pulse (55, 110), the off-wrist prompt, blood oxygen measured (97 %) |
 | `test_claude.py` | the Claude build only: long press on the face and a 0.6-1.8 s button hold open Claude (Voice Assistant); short press, the power menu and holds off the face are unchanged |
 | `stock_ui.py` | where things are on the stock screens (list rows, buttons); one place to update if a firmware moves them |
 
@@ -161,10 +169,11 @@ Known gaps, all visible in the log:
 | Missing | Effect |
 |---|---|
 | factory NVRAM (`nvram_factory`) | blank, so `Factory Config: init err`: no factory BT MAC, serial number or sensor calibration |
-| sensors on I2CMT (STK8321, VC9202), I2C 0x6A/0x75 | `i2c timeout`, `sensor init failed` |
+| I2C 0x6A | `i2c timeout` once at boot; the stock firmware carries on without it |
+| ambient light, NFC, sensor pin triggers | PPI channels started by a GPIO are not modelled (the stock firmware uses only TIMER3's); no ambient light reading |
+| SpO2 level | the model gives one red/infrared ratio, read as 97 %; the stock algorithm reads 97-98 % for any plausible ratio, so a test cannot set the level |
 | battery NTC | `Bat NTC sample fail` |
 | phone | no phone app: the watch stays unpaired (see "Getting to the watch face") |
-| timer clock switch in deep sleep | timers always count at 32 MHz, so after the screen times out (5 s) the firmware's measure of each deep sleep is ~1000x too long and its uptime and clock run ahead |
 | touch on the power menu | taps on Restart / Power off are seen by the touch driver but do nothing; unknown whether the watch does the same |
 | button hold 1.5-4 s | the power menu needs a 4 s hold; the exact threshold is not known |
 
@@ -172,12 +181,17 @@ Known gaps, all visible in the log:
 
 | Part | Model |
 |---|---|
-| CPU | Cortex-M33 via Unicorn. NVIC, SCB, PendSV, SVC, BASEPRI/PRIMASK masking, tail-chaining and exception entry/return are done in Python, because Unicorn has no M-profile exception model. |
+| CPU | Cortex-M33 via Unicorn. NVIC, SCB, PendSV, SVC, BASEPRI/PRIMASK masking, tail-chaining and exception entry/return are done in Python, because Unicorn has no M-profile exception model. That includes the extended frame (s0-s15 and FPSCR) for a thread that has used the FPU (CONTROL.FPCA), which Zephyr's context switch relies on to keep the floating-point registers of threads apart. |
 | Memory | SRAM, PSRAM (cached, write-through and uncached aliases on one buffer), and a virtual NOR with XIP windows at 0x10000000 (SYSTEM partition), 0x12000000 (sdfs) and 0x14000000 (raw, uncached) |
 | Boot state | what the bootloader leaves behind: `boot_info` at 0x2FF60000, the "ACPT" partition table and "FVER" record in the param partition, and Timer2 running as the cycle counter |
 | Boot ROM | high-level stand-ins for the ROM API tables at 0x188, 0x7030, 0x7090 and 0x70A0 (libc, printf, SPI NOR driver, the LZ4 `decompress` used for compressed bitmaps) |
 | SPI-NAND | the `spinand` flash device is replaced by a logical NAND image built from `res.bin`, `fonts.bin`, `res_e.bin` and `sdfs_k.bin`; `res_b` gets an empty valid SDFS directory unless a `res_b.bin` sits next to the firmware |
-| Timers | Timer0 (system tick), Timer1 (hrtimer), Timer2 (free-running) |
+| Timers | Timer0-5: Timer0 (system tick), Timer1 (hrtimer), Timer2 (free-running), Timer3 (accelerometer pacing), Timer4 (heart-rate clock check). Each counts at the clock `CMU_TIMERnCLK` selects: 32 MHz, 1 MHz (HOSC/32) or 32.768 kHz (the RC oscillator the firmware switches to before deep sleep) |
+| PPI | the WIC's PPI channels: a timer trigger starts an I2CMT task, as the firmware does to sample the accelerometer 25 times a second without the CPU |
+| I2CMT | the two I2C controllers that run transfer lists on their own (`sensors.py`): tasks with read and write descriptors, auto-reload ring buffers with half-full and complete interrupts |
+| Accelerometer | `sensors.STK8321` on I2CMT1: chip ID, range and rate registers, the data registers sampled from a motion function, FIFO. The axes match the watch: arm hanging down reads +1 g on x. |
+| Heart-rate sensor | `sensors.VC9202` on I2CMT0: its register set, the 20 kHz oscillator the driver calibrates against Timer4, a 128-byte sample FIFO filled at the configured rate, wear detection (proximity, ambient and skin levels) and the interrupt on GPIO 22. Samples are a pulse wave at the set rate (a fast rise, a slower fall with a dicrotic notch); in SpO2 mode the red and infrared LEDs differ in their ratio of pulse to level |
+| Vibration motor | PWM channel 0: the model records each run (start, stop, duty) |
 | PDMA, SDMA | PDMA: memory to UART and memory to memory. SDMA : the 2D copy/fill channels 1-4 and the LCD stream on channel 0, with completion IRQs |
 | GPU | `vglite.py`: the VG-Lite command stream (state writes, rectangle draws), filled vector paths (lines and Bezier curves, non-zero and even-odd fill, 4x4 anti-aliasing: arcs, rings, rounded cards), solid fills and image blits through the inverse matrix (rotation and scaling, as for clock hands) in the formats the firmware uses (RGB565, ARGB8565, ARGB8888, A4/A8 and others), the ten hardware blend modes. Register meanings come from running and disassembling the driver library itself. |
 | Display engine | `de.py`: three layers in every format the driver uses (RGB565, ARGB8888, ARGB8565, ARGB6666, A1-A8 glyph masks, CLUT indices), per-pixel blending with plane alpha, scaling, layer rotation, color fill, write-back to memory or feed to the LCD, the rotation unit's fast clear |
@@ -212,7 +226,7 @@ never writes anything back to a watch.
 
 ## Next steps
 
-1. Find the stock long-press hooks and add the Claude overlay; the feature tests guard everything else.
-2. Sensors (accelerometer, heart rate) and the deep-sleep timer clock.
+1. The Claude build should buzz on a button hold as it does on a long press (`test_claude.py` keeps this as an expected failure until it does).
+2. Charger and battery: the charging screen, low-battery warnings.
 3. A phone stand-in on the Bluetooth side, for pairing and for the agent link.
 4. Speed: Python MMIO callbacks dominate in polling-heavy phases.
