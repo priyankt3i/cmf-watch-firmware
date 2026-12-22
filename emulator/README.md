@@ -1,12 +1,13 @@
 # leopard_emu — boot-test watch firmware before flashing
 
 `leopard_emu.py` runs a CMF Watch Pro 2 firmware image on an emulated
-Actions ATS3089C ("leopard", Cortex-M33). It is a smoke test: it tells you
-whether an image gets through early boot, kernel start and driver init without
-faulting, so a broken image is caught here and not on the watch.
+Actions ATS3089C ("leopard", Cortex-M33), with its screen, touch panel, side
+button and crown. It boots the stock firmware to the watch face and every app,
+so a firmware change can be tried, and the [feature tests](#feature-tests)
+run, before anything is flashed.
 
 ```
-pip install unicorn pyelftools          # unicorn 2.1+
+pip install -r emulator/requirements.txt    # unicorn 2.1+, numpy, pillow, pytest
 
 # stock firmware, straight from the OTA file
 python3 emulator/leopard_emu.py original.bin
@@ -29,6 +30,9 @@ Useful options:
 | `--frames DIR` | save the panel as PNG after each screen update has landed (at most one per `--frame-gap` s, default 0.25) |
 | `--screen PNG` | save the panel at the end of the run |
 | `--touch T:X,Y[:HOLD]` | touch the screen at virtual time T s, held HOLD s (1.0 or more is a long press); repeatable |
+| `--swipe T:X0,Y0:X1,Y1[:DUR]` | drag a finger from (X0,Y0) to (X1,Y1) over DUR s (default 0.3) |
+| `--button T[:HOLD]` | press the side button (the crown) at T s, held HOLD s (default 0.1; 4 s opens the power menu) |
+| `--scroll T:STEPS` | turn the crown STEPS notches from T s, 0.3 s apart (negative: the other way) |
 | `--max-boots N` | follow up to N reboots (default 3); NOR, NAND and the RTC "remain" registers survive, like a real reset |
 | `--expect TEXT` | fail unless TEXT appears on UART0; repeatable |
 | `--state FILE` | keep the watch's data partitions (settings, NVRAM, user data) in FILE: loaded at the start if it exists, saved at the end, like a watch's flash between power-ups. Firmware images are never taken from it, so one state file works across firmware changes |
@@ -84,6 +88,66 @@ factory recovery (about 2.5 s of watch time); later runs with the same
 setting getter, its table at `0x101f0028` holds a setter and getter per
 setting).
 
+## Driving it from Python
+
+`watch.py` wraps the emulator for scripts and tests. Times are virtual
+seconds; the same firmware, state and inputs always give the same screens.
+
+```python
+from watch import Watch
+w = Watch("original.bin", state="watch.state", setup_done=True)
+w.wait_shown(16)                # the watch face (view IDs: see watch.py)
+w.press_button()                # app list
+w.wait_shown(18)
+w.scroll(-4)                    # crown, four notches down
+w.tap(233, 321)                 # Blood Oxygen
+w.wait_shown(115)
+w.save_screen("bo.png")
+print(w.focused_view(), w.display_on, w.log_since(0)[-2000:])
+```
+
+Inputs: `tap`, `long_press`, `swipe` / `swipe_left|right|up|down`,
+`press_button(hold=)`, `scroll(steps)`, `go_home()`. State: `focused_view()`
+and `view_events()` come from the UI manager's console lines, `screen()` is the
+panel as a numpy array (black while the display is off), `wait_for(regex)`
+waits on the console. `run()` follows reboots and raises `WatchError` on a
+CPU fault.
+
+## Feature tests
+
+`tests/` replays what a person does with the watch and checks where each input
+lands: the view the UI reports, and the screen against a golden image
+recorded from the stock firmware. They are the regression suite for firmware
+changes: build or patch a firmware, run the suite against it, and everything
+that still behaves like stock passes.
+
+```
+pytest emulator/tests -n 4                            # the repo's original.bin, 4 workers (~5 min)
+pytest emulator/tests -n 4 --firmware patched_ota.bin # another build
+pytest emulator/tests -k app_opens                    # just the apps
+pytest emulator/tests --update-golden                 # re-record the screens after an intended change
+```
+
+| File | Covers |
+|---|---|
+| `test_system.py` | boot to the face, blank-flash factory restore and reboot, first-boot language picker, screen timeout and button wake, power menu (button held 4 s) |
+| `test_navigation.py` | swipes around the face's pages (both ways), quick settings, notifications, long press face picker, button to the app list and back, crown and swipe scrolling of the list, crown on the face |
+| `test_apps.py` | all 25 apps open from the list to their own view and screen, and the button returns to the face |
+| `test_controls.py` | quick-settings wrist raise toggle, do not disturb and power saving prompts, flashlight and settings buttons, stopwatch start and pause, calculator 7 + 8 |
+| `stock_ui.py` | where things are on the stock screens (list rows, buttons); one place to update if a firmware moves them |
+
+Each test boots its own watch from a flash state saved after the first
+power-on (built once per firmware, cached in `tests/.cache/`), so tests are
+independent; a reboot or a firmware fatal error fails the test. A screen
+check allows 2-3% of the panel to differ, enough for a clock hand a tick
+later but not for a missing icon or a different page. On a failure the
+screen, the diff against the golden image (magenta = different) and the
+console go to `tests/output/`.
+
+Getting to the face needs the first-boot setup marked as done; the suite
+pokes the stock build's byte (see "Getting to the watch face"). For a build
+whose RAM layout differs, pass `--setup-poke ADDR:VALUE`.
+
 Known gaps, all visible in the log:
 
 | Missing | Effect |
@@ -91,12 +155,10 @@ Known gaps, all visible in the log:
 | factory NVRAM (`nvram_factory`) | blank, so `Factory Config: init err`: no factory BT MAC, serial number or sensor calibration |
 | sensors on I2CMT (STK8321, VC9202), I2C 0x6A/0x75 | `i2c timeout`, `sensor init failed` |
 | battery NTC | `Bat NTC sample fail` |
-| GPU paths | `vg_lite_draw` (vector paths: arcs, rounded shapes) is not drawn yet, so e.g. activity rings are missing; clears and image blits are drawn |
 | phone | no phone app: the watch stays unpaired (see "Getting to the watch face") |
-| JPEG decoder | SDMA transfers to and from it complete, but nothing is decoded |
 | timer clock switch in deep sleep | timers always count at 32 MHz, so after the screen times out (5 s) the firmware's measure of each deep sleep is ~1000x too long and its uptime and clock run ahead |
-| panel register reads | the ESD check reads zeros and resets the panel after ~3 s |
-| key/button | no `keyadc` model yet |
+| touch on the power menu | taps on Restart / Power off are seen by the touch driver but do nothing; unknown whether the watch does the same |
+| button hold 1.5-4 s | the power menu needs a 4 s hold; the exact threshold is not known |
 
 ## What is modelled
 
@@ -109,11 +171,14 @@ Known gaps, all visible in the log:
 | SPI-NAND | the `spinand` flash device is replaced by a logical NAND image built from `res.bin`, `fonts.bin`, `res_e.bin` and `sdfs_k.bin`; `res_b` gets an empty valid SDFS directory unless a `res_b.bin` sits next to the firmware |
 | Timers | Timer0 (system tick), Timer1 (hrtimer), Timer2 (free-running) |
 | PDMA, SDMA | PDMA: memory to UART and memory to memory. SDMA : the 2D copy/fill channels 1-4 and the LCD stream on channel 0, with completion IRQs |
-| GPU | `vglite.py`: the VG-Lite command stream (state writes, rectangle draws), solid fills and image blits through the inverse matrix (rotation and scaling, as for clock hands) in the formats the firmware uses (RGB565, ARGB8565, ARGB8888, A4/A8 and others), the ten hardware blend modes. Register meanings come from running and disassembling the driver library itself. |
+| GPU | `vglite.py`: the VG-Lite command stream (state writes, rectangle draws), filled vector paths (lines and Bezier curves, non-zero and even-odd fill, 4x4 anti-aliasing: arcs, rings, rounded cards), solid fills and image blits through the inverse matrix (rotation and scaling, as for clock hands) in the formats the firmware uses (RGB565, ARGB8565, ARGB8888, A4/A8 and others), the ten hardware blend modes. Register meanings come from running and disassembling the driver library itself. |
 | Display engine | `de.py`: three layers in every format the driver uses (RGB565, ARGB8888, ARGB8565, ARGB6666, A1-A8 glyph masks, CLUT indices), per-pixel blending with plane alpha, scaling, layer rotation, color fill, write-back to memory or feed to the LCD, the rotation unit's fast clear |
-| LCD | QSPI command and frame path to a 466x466 panel (CASET/RASET windows), tearing-effect pulses at 55 Hz on the TE GPIO |
+| LCD | QSPI command and frame path to a 466x466 panel (CASET/RASET windows), tearing-effect pulses at 55 Hz on the TE GPIO; the CO5300's sleep, display on/off and brightness commands, and its status registers for the driver's ESD check |
+| JPEG decoder | the hardware decoder (`jpeg_hw`): the SDMA input stream is traced back to its JPEG file and decoded with Pillow, then written out as RGB565 or RGB888 through the output channel, including the SRAM bounce buffer used for PSRAM targets |
 | Bluetooth controller | `btc.py`: the second CPU's side of the shared-RAM ring buffers; answers `MSG_BT_HCI_BUF` and every HCI command, records advertising data. No radio. |
-| I2C, touch | I2C controllers with a CST820 touch model (`--touch`), GPIO interrupts |
+| I2C, touch | I2C controllers with a CST820 touch model (`--touch`, `--swipe`), GPIO interrupts |
+| Side button | the PMU ON/OFF key (`--button`): the pressed bit the driver polls, short and long press pending bits and the PMU interrupt |
+| Crown rotation | the MT3511 optical sensor on I2C2 (`--scroll`): motion registers with 12-bit deltas and the motion interrupt on GPIO 58 |
 | UART0-2 | TX captured, so UART0 is the console |
 | PMU ADC | every channel ready, battery at `--battery-mv` (default 3900 mV), no charger |
 | Reboot | a watchdog reset from `sys_pm_reboot()` starts a fresh CPU on the same flash |
@@ -139,7 +204,7 @@ never writes anything back to a watch.
 
 ## Next steps
 
-1. Key (`keyadc`) input, then test the long-press → Claude overlay path with `--touch`.
-2. VG-Lite path drawing (arcs, rounded rectangles).
+1. Find the stock long-press hooks and add the Claude overlay; the feature tests guard everything else.
+2. Sensors (accelerometer, heart rate) and the deep-sleep timer clock.
 3. A phone stand-in on the Bluetooth side, for pairing and for the agent link.
 4. Speed: Python MMIO callbacks dominate in polling-heavy phases.

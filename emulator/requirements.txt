@@ -1,0 +1,7 @@
+# Emulator
+unicorn>=2.0
+numpy
+pillow          # screenshots, JPEG decoder model
+# Feature tests (emulator/tests)
+pytest
+pytest-xdist    # optional: pytest -n 4 runs tests in parallel
