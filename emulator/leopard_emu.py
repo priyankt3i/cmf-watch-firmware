@@ -101,6 +101,17 @@ PMUADC_INTMASK = 0x40004204
 PMUADC_PD = 0x40004208
 BATADC_DATA = 0x40004214
 IRQ_LRADC = 51
+# Side button: the PMU's ON/OFF key (soc_pmu.c, onoff_key_acts.c). While it is
+# held SYSTEM_SET_SVCC bit 17 reads 1; a press sets WAKE_PD_SVCC pending bits
+# (write 1 to clear) and raises IRQ_PMU when PMU_INTMASK enables them.
+PMU_INTMASK = 0x40004040
+SYSTEM_SET_SVCC = 0x40004108
+WAKE_PD_SVCC = 0x40004114
+ONOFF_PRES = 1 << 17
+WAKE_ONOFF_L, WAKE_ONOFF_S = 1 << 0, 1 << 1
+ONOFF_LONG_S = 1.0                  # hardware long-press pending (only used when short detect is off)
+IRQ_PMU = 52
+MT3511_STEP = 24                    # crown motion counts per notch (the stock driver reports at > 19)
 I2C_BASES = {0x40044000: 18, 0x40048000: 19, 0x4004C000: 25, 0x40074000: 26}   # base -> IRQ
 GPIO_BASE = 0x40068000              # soc_gpio.h: CTL(n) +4n, ODAT +0x200, BSR +0x210, BRR +0x220, IDAT +0x230, IRQ_PD +0x240
 IRQ_GPIO = 37
@@ -114,6 +125,8 @@ LCDC_BASE = 0x40064000              # lcdc_leopard.h LCDC_Type
 IRQ_LCD = 43
 SETTLE = 0.02                       # --frames: a screen update is complete after this long without transfers
 LCD_FRAME_S = 0.008                 # QSPI time for one full 466x466 RGB565 frame (~55 MB/s)
+JPEG_BASE = 0x40094000              # jpeg_hw.h JPEG_HW_Type
+IRQ_JPEG = 57
 DE_BASE = 0x4006C000                # de_leopard.h DE_Type
 IRQ_DE = 49
 DMA_BASE = 0x4001C000
@@ -352,6 +365,12 @@ class Leopard:
         self.i2c = {b: I2CController(self, b, irq) for b, irq in I2C_BASES.items()}
         self.touch = CST820()
         self.i2c[0x40044000].devices[0x15] = self.touch
+        # The crown's rotation sensor on I2C2 (the stock "knob" device);
+        # pressing the crown is the PMU ON/OFF key below.
+        self.crown = MT3511(self)
+        self.i2c[0x4004C000].devices[0x75] = self.crown
+        self.onoff_down = False
+        self.wake_pd = 0
         # GPIO: levels the emulator drives (pin -> 0/1) and interrupt pending bits
         self.gpio_level = {}
         self.gpio_pd = [0, 0, 0]
@@ -363,6 +382,7 @@ class Leopard:
         self.te_int_pin = None
         self.te_count = 0
         self.sdma = SDMA(self)
+        self.jpeg = JPEGDecoder(self)
         self.lcd = LCDC(self)
         self.de = DisplayEngine(self)
         self.gpu = VGLite(self)
@@ -374,6 +394,7 @@ class Leopard:
         self.events = []                        # log of injected input
         self.nor_writes = self.nor_erases = 0
         self.console = {n: bytearray() for n in UART_BASES.values()}
+        self.echo_console = True                # print UART0 lines as they arrive
         self.console_line = bytearray()
         self.poll_count = collections.Counter()
         self.poll_last = {}
@@ -941,8 +962,14 @@ class Leopard:
             return self.gpio_pd[(addr - GPIO_BASE - 0x240) // 4]
         if SDMA_BASE <= addr < SDMA_BASE + 0xD0C:
             return self.sdma.read(addr - SDMA_BASE)
+        if addr == SYSTEM_SET_SVCC:
+            return self.regs.get(addr, 0) & ~ONOFF_PRES | (ONOFF_PRES if self.onoff_down else 0)
+        if addr == WAKE_PD_SVCC:
+            return self.regs.get(addr, 0) & ~0x1FFFFF | self.wake_pd
         if base == LCDC_BASE:
             return self.lcd.read(addr - base)
+        if JPEG_BASE <= addr < JPEG_BASE + 0x60:
+            return self.jpeg.read(addr - JPEG_BASE)
         if DE_BASE <= addr < DE_BASE + 0x800:
             return self.de.read(addr - DE_BASE)
         if base == GPU_BASE:
@@ -1030,6 +1057,9 @@ class Leopard:
         if base == LCDC_BASE:
             self.lcd.write(addr - base, val)
             return
+        if JPEG_BASE <= addr < JPEG_BASE + 0x60:
+            self.jpeg.write(addr - JPEG_BASE, val)
+            return
         if DE_BASE <= addr < DE_BASE + 0x800:
             self.de.write(addr - DE_BASE, val)
             return
@@ -1066,6 +1096,13 @@ class Leopard:
                 if reg == 0x04 and (val & 1):
                     self.dma_run(ch)
                 return
+        if addr == SYSTEM_SET_SVCC:
+            self.regs[addr] = val & ~ONOFF_PRES
+            return
+        if addr == WAKE_PD_SVCC:                 # pending bits: write 1 to clear
+            self.wake_pd &= ~val
+            self.regs[addr] = val & ~0x1FFFFF
+            return
         if addr in (PMUADC_CTL, PMUADC_INTMASK, PMUADC_PD):
             if addr != PMUADC_PD:
                 self.regs[addr] = val
@@ -1130,7 +1167,7 @@ class Leopard:
         """The touch INT pin: given with --touch-pin, else the only falling-edge interrupt pin."""
         if getattr(self, "touch_int_pin", None) is not None:
             return self.touch_int_pin
-        falling = [p for p, t in self.gpio_irq_pins().items() if t in (1, 2)]
+        falling = [p for p, t in self.gpio_irq_pins().items() if t in (1, 2) and p != MT3511.PIN]
         return falling[0] if len(falling) == 1 else None
 
     def touch_report(self, event, x, y):
@@ -1158,6 +1195,52 @@ class Leopard:
             self.events.append((self.vtime(), "touch up (%d,%d)" % (x, y)))
             self.touch_report(CST820.EV_UP, x, y)
         self.at(t + hold, up)
+
+    def swipe(self, t, x0, y0, x1, y1, duration=0.3, report_ms=20):
+        """Finger down at (x0, y0) at virtual time t, dragged in a straight line to (x1, y1)."""
+        steps = max(1, int(duration * 1000 / report_ms))
+        pts = [(round(x0 + (x1 - x0) * k / steps), round(y0 + (y1 - y0) * k / steps)) for k in range(steps + 1)]
+
+        def down():
+            self.events.append((self.vtime(), "swipe (%d,%d) -> (%d,%d) in %.2fs" % (x0, y0, x1, y1, duration)))
+            self.touch_report(CST820.EV_DOWN, x0, y0)
+        self.at(t, down)
+        for k, (x, y) in enumerate(pts[1:], 1):
+            self.at(t + k * report_ms / 1000, lambda x=x, y=y: self.touch_report(CST820.EV_CONTACT, x, y))
+        self.at(t + duration + report_ms / 1000, lambda: self.touch_report(CST820.EV_UP, x1, y1))
+
+    def button(self, t, hold=0.1):
+        """Press the side button (the crown) at virtual time t for hold seconds."""
+        def down():
+            self.events.append((self.vtime(), "button down for %.2fs" % hold))
+            self.onoff_down = True
+            mask = self.regs.get(PMU_INTMASK, 0)
+            if mask & WAKE_ONOFF_S:
+                self.wake_pd |= WAKE_ONOFF_S
+                self.irq_pending[IRQ_PMU] = True
+            elif mask & WAKE_ONOFF_L:
+                self.at(self.vtime() + ONOFF_LONG_S, long)
+
+        def long():
+            if self.onoff_down:
+                self.wake_pd |= WAKE_ONOFF_L
+                self.irq_pending[IRQ_PMU] = True
+
+        def up():
+            self.events.append((self.vtime(), "button up"))
+            self.onoff_down = False
+        self.at(t, down)
+        self.at(t + hold, up)
+
+    def scroll(self, t, steps, counts=MT3511_STEP, gap=0.3):
+        """Turn the crown at virtual time t by steps notches (sign gives the direction)."""
+        sign = 1 if steps > 0 else -1
+        for k in range(abs(steps)):
+            def turn(k=k):
+                if k == 0:
+                    self.events.append((self.vtime(), "crown %+d steps" % steps))
+                self.crown.move(sign * counts)
+            self.at(t + k * gap, turn)
 
     def vtime(self):
         return self.instr / INSTR_PER_TIMER_TICK / CPU_HZ
@@ -1203,7 +1286,8 @@ class Leopard:
             for b in data:
                 if b == 0x0A:
                     line = self.console_line.decode("utf-8", "replace").rstrip("\r")
-                    print("[uart0] " + line, flush=True)
+                    if self.echo_console:
+                        print("[uart0] " + line, flush=True)
                     self.console_line = bytearray()
                 else:
                     self.console_line.append(b)
@@ -1597,6 +1681,8 @@ class Leopard:
             print("GPU         : %d command buffers; %s" % (self.gpu_kicks, self.gpu.summary()))
         if self.sdma.ops:
             print("2D DMA      : %s" % ", ".join("%s x%d" % kv for kv in sorted(self.sdma.ops.items())))
+        if self.jpeg.ops:
+            print("JPEG        : %s" % ", ".join("%s x%d" % kv for kv in sorted(self.jpeg.ops.items())))
         if self.de.ops:
             print("display eng.: %s; layers %s" % (", ".join("%s x%d" % kv for kv in sorted(self.de.ops.items())),
                                                   ", ".join("%s x%d" % kv for kv in self.de.formats.most_common())))
@@ -1680,6 +1766,7 @@ class SDMA:
         self.chan = [[0] * 8 for _ in range(5)]     # CTL START SADDR - DADDR - BC RC
         self.line = [[0] * 8 for _ in range(5)]     # LENGTH COUNT SSTRIDE DSTRIDE REMAIN ...
         self.fill = [0, 0, 0]
+        self.misc = {}                              # COUPLE_CONFIG (0xA0), COUPLE_BUF_ADDR, ... 
         self.ops = collections.Counter()
 
     def read(self, reg):
@@ -1687,6 +1774,8 @@ class SDMA:
             return self.ip
         if reg == 4:
             return self.ie
+        if 0x70 <= reg < 0x100:
+            return self.misc.get(reg, 0)
         if 0x100 <= reg < 0x600 and reg % 0x100 < 0x20:
             return self.chan[reg // 0x100 - 1][reg % 0x100 // 4]
         if 0xC00 <= reg < 0xCA0:
@@ -1709,6 +1798,8 @@ class SDMA:
             self.line[(reg - 0xC00) // 0x20][(reg - 0xC00) % 0x20 // 4] = val
         elif 0xD00 <= reg < 0xD0C:
             self.fill[(reg - 0xD00) // 4] = val
+        elif 0x70 <= reg < 0x100:
+            self.misc[reg] = val
 
     def rows(self, n):
         """(src, dst, length) per line of channel n's transfer."""
@@ -1726,7 +1817,7 @@ class SDMA:
         if src_dev or dst_dev:
             # A peripheral FIFO end (the JPEG decoder's input and output, for
             # one): nothing to copy, and the address registers are not memory.
-            self.ops["device %d->%d (not modelled)" % (src_dev, dst_dev)] += 1
+            self.ops["device %d->%d" % (src_dev, dst_dev)] += 1
             self.done(n)
             return
         try:
@@ -1751,6 +1842,87 @@ class SDMA:
             self.m.irq_pending[SDMA_IRQS[n]] = True
 
 
+class JPEGDecoder:
+    """The hardware JPEG decoder (jpeg_hw.c). The driver parses the headers
+    itself, loads the tables, points an SDMA channel at the stream (CTL
+    destination type set) and another at the output (source type set, bit 24,
+    bits 20-23 output format: 0 RGB888, else RGB565), sets the crop window
+    (WINDOW_START x|y<<16, WINDOW_SIZE w|h<<16) and writes ENABLE |= 5. Output
+    to PSRAM goes through an SRAM bounce buffer and the "couple" channel
+    (SDMA COUPLE_CONFIG/COUPLE_BUF_ADDR). Here the stream is decoded whole
+    with Pillow, the window written to the final destination row by row, and
+    INTERRUPT bit 1 (frame finished) raised with IRQ_JPEG. The stream the
+    driver hands over starts after the headers, so the decoder looks back for
+    the file's start-of-image marker and lets Pillow decode the whole file.""" 
+    ENABLE, INTERRUPT, WINDOW_SIZE, WINDOW_START = 0x00, 0x04, 0x18, 0x20
+
+    def __init__(self, m):
+        self.m = m
+        self.regs = {}
+        self.ops = collections.Counter()
+
+    def read(self, reg):
+        return self.regs.get(reg, 0)
+
+    def write(self, reg, val):
+        old = self.regs.get(reg, 0)
+        self.regs[reg] = val
+        if reg == self.ENABLE and val & 1 and not old & 1:
+            self.m.at(self.m.vtime() + 0.0005, self.decode)
+
+    def decode(self):
+        sd, uc = self.m.sdma, self.m.uc
+        inp = [n for n in range(1, 5) if sd.chan[n][0] >> 8 & 0x3F]
+        out = [n for n in range(1, 5) if sd.chan[n][0] & 0x3F and sd.chan[n][0] & (1 << 24)]
+        status = 2
+        try:
+            if not inp or not out:
+                raise ValueError("no SDMA channels set up")
+            src, n = sd.chan[inp[0]][2], sd.chan[inp[0]][6]
+            ctl = sd.chan[out[0]][0]
+            dst, line = sd.chan[out[0]][4], sd.line[out[0]]
+            couple = sd.misc.get(0xA0, 0)
+            if couple:                                  # bounce buffer + couple channel
+                buf = sd.misc.get(0xA4, 0)
+                cpl = [k for k in range(1, 5) if k != out[0] and sd.chan[k][2] == buf]
+                if cpl:
+                    dst, line = sd.chan[cpl[0]][4], sd.line[cpl[0]]
+            # The stream starts at the entropy-coded data (the driver parsed the
+            # headers): find the file's start-of-image marker just before it.
+            back = min(0x4000, src & 0xFFFFF)
+            data = bytes(uc.mem_read(src - back, back + n))
+            soi = data.rfind(b"\xff\xd8\xff", 0, back + 1)
+            if soi < 0:
+                raise ValueError("no JPEG header before the stream")
+            from PIL import Image
+            import io
+            img = Image.open(io.BytesIO(data[soi:])).convert("RGB")
+            ws, wz = self.regs.get(self.WINDOW_START, 0), self.regs.get(self.WINDOW_SIZE, 0)
+            x, y, w, h = ws & 0xFFFF, ws >> 16, wz & 0xFFFF, wz >> 16
+            w, h = w or img.width, h or img.height
+            px = img.crop((x, y, x + w, y + h)).tobytes()
+            fmt = ctl >> 20 & 0xF
+            if fmt == 0:                                # RGB888, stored B, G, R
+                rows = [bytes(b for i in range(w) for b in px[(r * w + i) * 3:(r * w + i) * 3 + 3][::-1])
+                        for r in range(h)]
+            else:                                       # RGB565 little-endian
+                rows = []
+                for r in range(h):
+                    seg = px[r * w * 3:(r + 1) * w * 3]
+                    rows.append(b"".join(struct.pack("<H", (seg[i] >> 3) << 11 | (seg[i + 1] >> 2) << 5 | seg[i + 2] >> 3)
+                                         for i in range(0, len(seg), 3)))
+            stride = line[3] or len(rows[0])
+            for r, row in enumerate(rows):
+                uc.mem_write(dst + r * stride, row)
+            self.ops["%dx%d %s" % (w, h, "RGB888" if fmt == 0 else "RGB565")] += 1
+        except Exception as e:                          # a modelling gap must not stop the firmware
+            self.ops["failed: %s" % e] += 1
+            status = 0x08                               # an error bit the driver reports
+        self.regs[self.INTERRUPT] = status
+        if self.regs.get(self.ENABLE, 0) & 4:
+            self.m.irq_pending[IRQ_JPEG] = True
+
+
 class LCDC:
     """The LCD controller on its QSPI port (lcdc_leopard.c) and the panel
     behind it. Panel commands arrive as QSPI_CMD + DATA; CASET/RASET (0x2A,
@@ -1770,10 +1942,28 @@ class LCDC:
         self.cmds = collections.Counter()
         self.on_frame = []                  # callbacks(lcdc) after each frame lands
         self.last_frame_t = self.burst_t = 0.0
+        # The CO5300 AMOLED panel's own state, as set by its commands
+        self.sleeping, self.display_on, self.brightness = True, False, 255
+
+    @property
+    def lit(self):
+        """Is the panel showing its picture (awake, display on, brightness above 0)?"""
+        return not self.sleeping and self.display_on and self.brightness > 0
+
+    def panel_reg(self, reg):
+        """Panel register reads (lcdc_read_config): the driver's ESD check wants
+        0x0A (power mode) 0x9C when awake and on, 0x0F not 0xC1, 0x66 and 0x0D 0."""
+        if reg == 0x0A:
+            return 0x88 | (0 if self.sleeping else 0x10) | (0x04 if self.display_on else 0)
+        if reg == 0x0F:
+            return 0xC0
+        return 0
 
     def read(self, reg):
         if reg == 0x48:
             return self.pending
+        if reg == 0x20 and self.regs.get(0x34, 0) >> 24 == 0x03:     # QSPI read command
+            return self.panel_reg(self.regs[0x34] >> 8 & 0xFF)
         v = self.regs.get(reg, 0)
         if reg == 0x2C and not self.busy:
             v &= ~(1 << 31)
@@ -1788,6 +1978,12 @@ class LCDC:
         if reg == 0x20:                         # DATA: the (last) parameter word of a panel command
             cmd = (self.regs.get(0x34, 0) >> 8) & 0xFF
             self.cmds[cmd] += 1
+            if cmd in (0x10, 0x11):             # sleep in / out
+                self.sleeping = cmd == 0x10
+            elif cmd in (0x28, 0x29):           # display off / on
+                self.display_on = cmd == 0x29
+            elif cmd == 0x51:                   # brightness
+                self.brightness = val & 0xFFFF
             if cmd in (0x2A, 0x2B):
                 lo, hi = val >> 16 & 0xFFFF, val & 0xFFFF
                 if cmd == 0x2A:
@@ -1844,8 +2040,12 @@ class LCDC:
         for cb in self.on_frame:
             cb(self)
 
+    def visible(self):
+        """What the panel shows: its memory when lit, else black."""
+        return bytes(self.fb) if self.lit else bytes(len(self.fb))
+
     def save(self, path):
-        write_png(path, LCD_W, LCD_H, bytes(self.fb))
+        write_png(path, LCD_W, LCD_H, self.visible())
 
 
 class I2CDevice:
@@ -1899,6 +2099,42 @@ class CST820(I2CDevice):
         r[0x04] = x & 0xFF
         r[0x05] = (y >> 8) & 0x0F
         r[0x06] = y & 0xFF
+
+
+class MT3511(I2CDevice):
+    """The crown's rotation sensor: an "mt3511" optical motion sensor on I2C2 at
+    0x75, with PixArt PAT9125-style registers as the stock driver reads them:
+    0x02 motion status (bit 7), 0x03/0x04 delta X/Y low bytes, 0x12 their high
+    nibbles (X << 4 | Y), all 12-bit two's complement. Reading 0x02 latches the
+    motion gathered since the last read and clears it. The motion line (GPIO 58,
+    GPIOB pin 26) is low while motion is waiting to be read: the driver takes a
+    falling-edge interrupt, then polls every 20 ms. It turns X motion into
+    scroll keys (codes 30/31) once a read moves more than 2 counts and the sum
+    passes 19.
+    """
+    PIN = 58
+
+    def __init__(self, m):
+        super().__init__("mt3511", {0x00: 0x31, 0x01: 0x91})
+        self.m = m
+        self.dx = self.dy = 0
+
+    def move(self, dx, dy=0):
+        self.dx += dx
+        self.dy += dy
+        self.m.gpio_set(self.PIN, 0)
+
+    def read(self, n):
+        if self.ptr == 0x02:
+            dx = max(-2048, min(2047, self.dx))
+            dy = max(-2048, min(2047, self.dy))
+            self.dx = self.dy = 0
+            r = self.regs
+            r[0x02] = 0x80 if dx or dy else 0
+            r[0x03], r[0x04] = dx & 0xFF, dy & 0xFF
+            r[0x12] = (dx >> 8 & 0xF) << 4 | (dy >> 8 & 0xF)
+            self.m.gpio_set(self.PIN, 1)
+        return super().read(n)
 
 
 class I2CController:
@@ -2324,6 +2560,12 @@ def main():
                     help="touch the screen at virtual time T seconds at pixel X,Y, held HOLD s "
                          "(default 0.1; 1.0 or more is a long press). Repeatable.")
     ap.add_argument("--touch-pin", type=int, help="GPIO of the touch INT line (default: auto-detect)")
+    ap.add_argument("--swipe", action="append", default=[], metavar="T:X0,Y0:X1,Y1[:DUR]",
+                    help="drag a finger from X0,Y0 to X1,Y1 starting at T, over DUR s (default 0.3). Repeatable.")
+    ap.add_argument("--button", action="append", default=[], metavar="T[:HOLD]",
+                    help="press the side button (crown) at T, held HOLD s (default 0.1). Repeatable.")
+    ap.add_argument("--scroll", action="append", default=[], metavar="T:STEPS",
+                    help="turn the crown STEPS notches at T (negative: the other way). Repeatable.")
     ap.add_argument("--screen", metavar="PNG", help="save the panel contents at the end of the run")
     ap.add_argument("--frames", metavar="DIR",
                     help="save the panel after LCD frames, at most one PNG per --frame-gap seconds")
@@ -2344,6 +2586,17 @@ def main():
         parts = spec.split(":")
         x, y = (int(v) for v in parts[1].split(","))
         touches.append((float(parts[0]), x, y, float(parts[2]) if len(parts) > 2 else 0.1))
+    inputs = []                                 # (t, method, args)
+    for spec in a.swipe:
+        parts = spec.split(":")
+        p0, p1 = ([int(v) for v in q.split(",")] for q in parts[1:3])
+        inputs.append((float(parts[0]), "swipe", (*p0, *p1, float(parts[3]) if len(parts) > 3 else 0.3)))
+    for spec in a.button:
+        parts = spec.split(":")
+        inputs.append((float(parts[0]), "button", (float(parts[1]) if len(parts) > 1 else 0.1,)))
+    for spec in a.scroll:
+        t, steps = spec.split(":")
+        inputs.append((float(t), "scroll", (int(steps),)))
     if a.frames:
         os.makedirs(a.frames, exist_ok=True)
     pokes = []
@@ -2366,6 +2619,9 @@ def main():
         for t, x, y, hold in touches:           # times are since power-on, across reboots
             if t >= t_base:
                 m.press(t - t_base, x, y, hold)
+        for t, method, args in inputs:
+            if t >= t_base:
+                getattr(m, method)(t - t_base, *args)
         if a.frames:
             # A screen update arrives as a burst of window transfers (often a
             # dozen tiles), so save each picture once its burst is over: when

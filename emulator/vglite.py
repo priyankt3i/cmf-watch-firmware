@@ -99,6 +99,99 @@ def _f32(v):
     return struct.unpack("<f", struct.pack("<I", v & 0xFFFFFFFF))[0]
 
 
+# path opcodes -> coordinate count, relative?, kind
+PATH_OPS = {0: (0, False, "end"), 1: (0, False, "close"), 2: (2, False, "move"), 3: (2, True, "move"),
+            4: (2, False, "line"), 5: (2, True, "line"), 6: (4, False, "quad"), 7: (4, True, "quad"),
+            8: (6, False, "cubic"), 9: (6, True, "cubic")}
+PATH_FMT = {0: ("b", 1), 1: ("h", 2), 2: ("i", 4), 3: ("f", 4)}    # S8, S16, S32, FP32
+
+
+def parse_path(data, fmt):
+    """VG-Lite path data (each opcode takes one element of the data size) ->
+    list of closed polygons as (n, 2) float arrays, curves flattened."""
+    code, size = PATH_FMT[fmt]
+    n = len(data) // size
+    vals = struct.unpack("<%d%s" % (n, code), data[:n * size])
+    polys, cur, start = [], [], (0.0, 0.0)
+    px = py = 0.0
+    i = 0
+    while i < n:
+        if fmt == 3:                         # FP32: the opcode word holds an integer
+            op = struct.unpack_from("<I", data, i * 4)[0] & 0xFF
+        else:
+            op = int(vals[i]) & 0xFF
+        if op not in PATH_OPS:
+            break
+        cnt, rel, kind = PATH_OPS[op]
+        if i + 1 + cnt > n:
+            break
+        a = [float(v) for v in vals[i + 1:i + 1 + cnt]]
+        i += 1 + cnt
+        if rel:
+            a = [v + (px if k % 2 == 0 else py) for k, v in enumerate(a)]
+        if kind == "end":
+            break
+        if kind in ("move", "close"):
+            if len(cur) > 2:
+                polys.append(np.array(cur))
+            if kind == "close":
+                cur, (px, py) = [], start
+                continue
+            px, py = a
+            start, cur = (px, py), [(px, py)]
+            continue
+        if not cur:
+            cur = [(px, py)]
+        if kind == "line":
+            px, py = a
+            cur.append((px, py))
+        else:
+            pts = [(px, py)] + [(a[k], a[k + 1]) for k in range(0, cnt, 2)]
+            length = sum(np.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1))
+            steps = int(min(64, max(4, length / 3)))
+            t = np.linspace(0, 1, steps + 1)[1:, None]
+            p = np.array(pts)
+            if kind == "quad":
+                q = (1 - t) ** 2 * p[0] + 2 * (1 - t) * t * p[1] + t ** 2 * p[2]
+            else:
+                q = ((1 - t) ** 3 * p[0] + 3 * (1 - t) ** 2 * t * p[1] + 3 * (1 - t) * t ** 2 * p[2]
+                     + t ** 3 * p[3])
+            cur.extend(map(tuple, q))
+            px, py = pts[-1]
+    if len(cur) > 2:
+        polys.append(np.array(cur))
+    return polys
+
+
+def coverage(polys, x0, y0, w, h, even_odd=False, ss=4):
+    """Fraction of ss x ss sample points of each pixel in the box inside the polygons."""
+    acc = np.zeros((h * ss, w * ss + 1), np.int32)
+    for p in polys:
+        q = np.vstack((p, p[:1]))
+        ax, ay, bx, by = q[:-1, 0], q[:-1, 1], q[1:, 0], q[1:, 1]
+        keep = ay != by
+        ax, ay, bx, by = ax[keep], ay[keep], bx[keep], by[keep]
+        if not len(ax):
+            continue
+        sgn = np.where(by > ay, 1, -1)
+        lo, hi = np.minimum(ay, by), np.maximum(ay, by)
+        # sample rows k at y = y0 + (k + 0.5) / ss, crossed when lo <= y < hi
+        k0 = np.clip(np.ceil((lo - y0) * ss - 0.5), 0, h * ss).astype(np.int64)
+        k1 = np.clip(np.ceil((hi - y0) * ss - 0.5), 0, h * ss).astype(np.int64)
+        cnt = k1 - k0
+        if cnt.sum() == 0:
+            continue
+        e = np.repeat(np.arange(len(ax)), cnt)
+        k = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt) + k0[e]
+        ys = y0 + (k + 0.5) / ss
+        xs = ax[e] + (ys - ay[e]) * (bx[e] - ax[e]) / (by[e] - ay[e])
+        col = np.clip(np.ceil((xs - x0) * ss - 0.5), 0, w * ss).astype(np.int64)
+        np.add.at(acc, (k, col), sgn[e])
+    wind = np.cumsum(acc[:, :-1], axis=1)
+    inside = (wind & 1) if even_odd else (wind != 0)
+    return inside.reshape(h, ss, w, ss).mean(axis=(1, 3), dtype=np.float32)
+
+
 class VGLite:
     def __init__(self, m):
         self.m = m
@@ -154,7 +247,39 @@ class VGLite:
             w, h = words[1] & 0xFFFF, words[1] >> 16
             self.rect(ctl, x, y, w, h)
         else:
-            self.skipped["path draw"] += 1
+            self.path(ctl, words)
+
+    # -- paths ----------------------------------------------------------
+    def path(self, ctl, words):
+        """Fill a path: 0A34 format (bits 20-21: S8/S16/S32/FP32, bit 4: even-odd),
+        0A40-0A45 matrix (x' = a*x + b*y + c, y' = d*x + e*y + f), 0A39/0A3A
+        bounding box (x|y<<16, w|h<<16), painted like a rectangle (colour or
+        bound image) and anti-aliased with 4x4 samples per pixel."""
+        if np is None:
+            self.skipped["no numpy"] += 1
+            return
+        fmt = self.s(0xA34)
+        polys = parse_path(struct.pack("<%dI" % len(words), *words), fmt >> 20 & 3)
+        if not polys:
+            self.skipped["empty path"] += 1
+            return
+        a, b, c, d, e, f = (_f32(self.s(r)) for r in range(0xA40, 0xA46))
+        polys = [np.stack((a * p[:, 0] + b * p[:, 1] + c, d * p[:, 0] + e * p[:, 1] + f), -1) for p in polys]
+        cw, ch = self.s(0xA13) & 0xFFFF, self.s(0xA13) >> 16
+        bx, by = self.s(0xA39) & 0xFFFF, self.s(0xA39) >> 16
+        bw, bh = self.s(0xA3A) & 0xFFFF, self.s(0xA3A) >> 16
+        allp = np.concatenate(polys)
+        x0 = max(0, bx if bw else 0, int(np.floor(allp[:, 0].min())))
+        y0 = max(0, by if bh else 0, int(np.floor(allp[:, 1].min())))
+        x1 = min(cw, bx + bw if bw else cw, int(np.ceil(allp[:, 0].max())) + 1)
+        y1 = min(ch, by + bh if bh else ch, int(np.ceil(allp[:, 1].max())) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        cov = coverage(polys, x0, y0, x1 - x0, y1 - y0, even_odd=bool(fmt & 0x10))
+        if not cov.any():
+            return
+        self.ops["path"] += 1
+        self.rect(ctl, x0, y0, x1 - x0, y1 - y0, cover=cov)
 
     # -- pixels ---------------------------------------------------------
     def _read(self, addr, stride, x, y, w, h, nbytes):
@@ -236,7 +361,7 @@ class VGLite:
         img = self._unpack(rows, 0, iw, layout)
         return img[np.clip(vi - v0, 0, v1 - v0 - 1), ui], mask
 
-    def rect(self, ctl, x, y, w, h):
+    def rect(self, ctl, x, y, w, h, cover=None):
         if np is None:
             self.skipped["no numpy"] += 1
             return
@@ -260,10 +385,12 @@ class VGLite:
             src, mask = got
             if mode == 2:
                 src = src * paint
-            self.ops["blit"] += 1
+            if cover is None:
+                self.ops["blit"] += 1
         else:
             src = np.broadcast_to(paint, (h, w, 4))
-            self.ops["fill"] += 1
+            if cover is None:
+                self.ops["fill"] += 1
         nb = _bytes(layout)
         addr, stride = self.s(0xA11), self.s(0xA12)
         rows = self._read(addr, stride, x, y, w, h, nb)
@@ -271,6 +398,9 @@ class VGLite:
         out = self._blend(ctl >> 8 & 15, src, dst)
         if mask is not None:
             out = np.where(mask[..., None], out, dst)
+        if cover is not None:                   # path coverage: 0..1 per pixel
+            k = cover[:h, :w, None]
+            out = dst + (out - dst) * k
         packed = self._pack(out, layout)
         for r in range(h):
             self.m.uc.mem_write(addr + (y + r) * stride + x * nb, packed[r].tobytes())
