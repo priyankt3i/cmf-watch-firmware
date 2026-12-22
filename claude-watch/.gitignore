@@ -1,0 +1,8 @@
+# the SDK checkout (make sdk), build output and anything that holds the pairing key
+/.sdk/
+/target/
+*.wp2app
+*.wp2icon
+*.key
+bridge/.venv/
+__pycache__/

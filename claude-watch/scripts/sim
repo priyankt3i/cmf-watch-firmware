@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Runs the app in the SDK's host simulator: scripts/sim [options] (the SDK's scripts/sim --help lists them;
+# --headless --frames DIR for screenshots, --tcp PORT for the bridge's --sim PORT).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+sdk=${SDK:-$root/.sdk/cmf-watch-sdk}
+host=$(rustc -vV | sed -n 's/^host: //p')
+lib=$sdk/sim/target/release
+(cd "$sdk/sim" && cargo build --release -q)
+(cd "$root" && RUSTFLAGS="--cfg wp2_sim --check-cfg=cfg(wp2_sim) -L native=$lib -C link-arg=-Wl,-rpath,$lib" \
+    cargo build -q --target "$host" --target-dir "$root/target/sim" -p claude \
+    --config profile.dev.overflow-checks=false --config profile.dev.debug-assertions=false)
+export WP2_SIM_ROOT=$sdk
+exec "$root/target/sim/$host/debug/claude" "$@"

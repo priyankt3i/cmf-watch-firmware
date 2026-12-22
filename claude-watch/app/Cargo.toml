@@ -1,0 +1,19 @@
+[package]
+name = "claude"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+cmf-wp2-app.workspace = true
+cmf-wp2-ui.workspace = true
+chacha20poly1305 = { version = "0.11", default-features = false }
+chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
+
+[dev-dependencies]
+wp2-core.workspace = true
+serde_json = "1"
+
+[[bin]]
+name = "claude"
+bench = false

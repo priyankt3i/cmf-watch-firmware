@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Builds target/claude.wp2app (the SDK's scripts/build-app, for an app outside the SDK tree).
+# CLAUDE_WATCH_KEY_FILE: the pairing key to build in (`claude-watch keygen`); without it, the insecure dev key.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+sdk=${SDK:-$root/.sdk/cmf-watch-sdk}
+version=${VERSION:-1}
+host=$(rustc -vV | sed -n 's/^host: //p')
+export PATH="$(rustc --print sysroot)/lib/rustlib/$host/bin:$PATH"  # llvm-objcopy from rustup's llvm-tools
+mkdir -p "$root/target/icon"
+export WP2_ICON=$root/target/icon/claude.wp2icon
+resvg -w 96 -h 96 "$root/app/icon.svg" "$root/target/icon/claude.png"
+(cd "$sdk" && uv run --quiet --locked python -m wp2apps.icon "$root/target/icon/claude.png" "$WP2_ICON")
+(cd "$root" && cargo build --release -p claude)
+elf=$root/target/thumbv7em-none-eabi/release/claude
+llvm-objcopy -O binary --set-section-flags .data=alloc,load,contents "$elf" "$root/target/claude.bin"
+rm -f "$root/target/claude.wp2app"
+(cd "$sdk" && uv run --quiet --locked wp2apps pack "$root/target/claude.bin" --elf "$elf" \
+    --name claude --version "$version" --output "$root/target/claude.wp2app")
+ls -l "$root/target/claude.bin" "$root/target/claude.wp2app"
