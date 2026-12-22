@@ -1669,7 +1669,10 @@ class SDMA:
     """The SDMA block (dma2d_lite.c, lcdc_leopard.c). Channel 0 streams frames
     to the LCD controller and finishes when the LCDC transfer does; channels
     1-4 are memory-to-memory copies and color fills (2D "stride mode" when
-    CTL bit 24 is set) that complete at once and raise their interrupt."""
+    CTL bit 24 is set) that complete at once and raise their interrupt.
+    CTL bits 0-5 and 8-13 name the source and destination (0 = memory, else
+    a peripheral such as the JPEG decoder, vdma_acts.c); transfers with a
+    peripheral end only complete."""
 
     def __init__(self, m):
         self.m = m
@@ -1719,6 +1722,13 @@ class SDMA:
     def run(self, n):
         ctl = self.chan[n][0]
         uc = self.m.uc
+        src_dev, dst_dev = ctl & 0x3F & ~2, ctl >> 8 & 0x3F     # DMA_CTL_SRC/DST_TYPE, 0 = memory
+        if src_dev or dst_dev:
+            # A peripheral FIFO end (the JPEG decoder's input and output, for
+            # one): nothing to copy, and the address registers are not memory.
+            self.ops["device %d->%d (not modelled)" % (src_dev, dst_dev)] += 1
+            self.done(n)
+            return
         try:
             if ctl & 2:
                 pattern = struct.pack("<3I", *self.fill)

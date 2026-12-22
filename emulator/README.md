@@ -93,6 +93,8 @@ Known gaps, all visible in the log:
 | battery NTC | `Bat NTC sample fail` |
 | GPU paths | `vg_lite_draw` (vector paths: arcs, rounded shapes) is not drawn yet, so e.g. activity rings are missing; clears and image blits are drawn |
 | phone | no phone app: the watch stays unpaired (see "Getting to the watch face") |
+| JPEG decoder | SDMA transfers to and from it complete, but nothing is decoded |
+| timer clock switch in deep sleep | timers always count at 32 MHz, so after the screen times out (5 s) the firmware's measure of each deep sleep is ~1000x too long and its uptime and clock run ahead |
 | panel register reads | the ESD check reads zeros and resets the panel after ~3 s |
 | key/button | no `keyadc` model yet |
 
