@@ -42,3 +42,19 @@ app.bin = ACTH header (0x200) + Cortex-M33 image linked at 0x10000000
   img_chksum = 0xFFFFFFFF - sum32(body), hdr_chksum = 0xFFFFFFFF - sum32(header)
   flags = 0, no TLV: the stock image is not signed
 ```
+
+# libmatch — name the functions in the stripped stock image
+
+The stock `app.bin` is stripped, but it links the SDK's prebuilt libraries
+unchanged. `libmatch.py` finds each library function in the image (masking the
+bytes relocations patch), then follows the matched functions' calls and
+literal pools to name more, including application functions the libraries
+call. The result is a plain symbol file for `leopard_emu.py --syms`.
+
+```
+python3 tools/libmatch.py unpacked/TEMP/app.bin \
+    $SDK/zephyr/lib/*.a $SDK/framework/*/lib*.a ... -o stock.syms
+```
+
+Against the stock image and the SDK's libraries it recovers about 1,700 names.
+Needs `pyelftools`.
