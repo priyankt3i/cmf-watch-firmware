@@ -66,8 +66,8 @@ class Cleaner:
                 if self.newlines >= 2 or self.size == 0:
                     continue
                 self.newlines += 1
-            elif c == " " and (self.size == 0 or self.newlines):
-                continue  # no leading spaces on a line
+            elif c == " " and (self.size == 0 or self.newlines or self.out[-1] == " "):
+                continue  # no leading or double spaces
             else:
                 self.newlines = 0
             n = len(c.encode("utf-8"))
