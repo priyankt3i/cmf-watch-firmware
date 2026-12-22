@@ -45,10 +45,14 @@ It can also control the watch's own features.
 ## Work order
 
 1. ✅ Firmware container formats fully decoded, byte-identical repack (`tools/actfw.py`).
-2. ✅ Emulator that boots the stock image to the UI service (`emulator/`).
-3. Emulator: SPI-NAND resources, display capture, touch and key injection.
-4. Recover symbols in the stock image (function matching against an SDK
-   `bt_watch` build), and find the long-press hook points.
-5. Minimal patch: a long press opens a "Hello from Claude" overlay. Emulator first,
-   then the test ladder in `flash-safety.md`.
-6. Phone bridge and agent tools.
+2. ✅ Emulator that boots the stock image to the watch face and every app (`emulator/`).
+3. ✅ Emulator: SPI-NAND resources, display capture, touch, side button and crown input.
+4. ✅ Feature test suite recorded from stock (`emulator/tests/`, 50+ tests with golden screens).
+5. ✅ Hook points found: the face's long-press handler (`0x100ae440`, "clocksel view
+   enter") and the launcher key handler (`_launcher_key_event_handle`, `0x1005af..`).
+6. ✅ First patch (`tools/claude_patch.py`): long press on the face, or holding the
+   button 0.5-2 s on the face, opens Voice Assistant, which hands over to the
+   phone's assistant (Claude) over HFP. Everything else passes the stock suite.
+7. Hardware: the test ladder in `flash-safety.md`, with `build/claude.bin` as step 4.
+8. A Claude screen of its own on the watch (text replies, status) fed by a phone
+   bridge, then agent tools that control watch features.

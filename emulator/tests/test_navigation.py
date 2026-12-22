@@ -42,12 +42,20 @@ def test_button_closes_face_overlays(watch, swipe):
     watch.wait_shown(W.FACE)
 
 
+@pytest.mark.variant("stock")
 def test_long_press_on_face_opens_face_picker(watch, expect_screen):
     watch.long_press(*W.CENTER)
     watch.wait_shown(W.FACE_PICKER)
     expect_screen("face_picker", tolerance=0.03)
     watch.press_button()
     watch.wait_shown(W.FACE)
+
+
+def test_face_picker_opens_from_settings(watch, expect_screen):
+    watch.wait_shown(UI.open_app(watch, "settings"))
+    watch.tap(*UI.SETTINGS_WATCH_FACE)
+    watch.wait_shown(W.FACE_PICKER)
+    expect_screen("face_picker", tolerance=0.03)
 
 
 def test_button_opens_app_list_and_goes_home(watch, expect_screen):

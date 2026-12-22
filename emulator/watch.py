@@ -45,6 +45,7 @@ FACE_PICKER = 17            # long press on the face
 APP_LIST = 18               # side button on the face
 POWER_MENU = 62             # side button held 4 s
 CONFIRM = 152               # "turn on ...?" prompt (do not disturb, power saving)
+VOICE_ASSISTANT = 207       # asks the phone's assistant (AT+BVRA); the Claude build's entry point
 LANGUAGE = 164              # first-boot setup: language picker
 
 # Console lines that mean the firmware hit a fatal error or an assertion.

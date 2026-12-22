@@ -41,13 +41,14 @@ That is why every image runs in `emulator/leopard_emu.py` before it goes near a 
 | 1 | `actfw unpack` + `pack` of stock (byte-identical) | proves the toolchain on the device: the OTA install path, with zero code change | the watch updates and works as before |
 | 2 | stock with only the version name changed | proves a *re-packed* package is accepted | the version name shows in settings |
 | 3 | stock app with one harmless code patch (e.g. a changed string) | proves a modified app passes the bootloader | the patched string is visible |
-| 4 | the Claude overlay patch | the real feature | full regression on the watch |
+| 4 | `build/claude.bin` from `tools/claude_patch.py` (long press / button hold opens Voice Assistant) | the real feature | long press on the face opens Voice Assistant; the rest as stock |
 
 Before each hardware step:
 
 ```
 python3 tools/actfw.py verify  candidate.bin --ref original.bin   # must PASS
 python3 emulator/leopard_emu.py candidate.bin --expect "Booting Zephyr OS"
+pytest emulator/tests -n 4 --firmware candidate.bin                # must pass
 ```
 
 Keep every partition at or below its stock size (`verify --ref` enforces this):

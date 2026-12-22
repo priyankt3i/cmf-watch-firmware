@@ -50,6 +50,8 @@ QS_SETTINGS = (368, 334)        # opens settings
 CONFIRM_NO = (160, 386)         # the prompt's two buttons
 CONFIRM_YES = (320, 386)
 
+SETTINGS_WATCH_FACE = (233, 175)    # Settings: "Watch face settings", the first row
+
 POWER_RESTART = (240, 104)      # power menu (button held 4 s)
 POWER_OFF = (240, 316)
 

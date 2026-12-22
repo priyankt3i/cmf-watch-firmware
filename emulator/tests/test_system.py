@@ -1,4 +1,6 @@
-"""Power-on, first boot, restart, screen timeout: the watch as a whole."""
+"""Power-on, first boot, screen timeout, power menu: the watch as a whole."""
+
+import pytest
 
 import watch as W
 
@@ -54,6 +56,7 @@ def test_holding_the_button_opens_the_power_menu(watch, expect_screen):
     expect_screen("power_menu")
 
 
+@pytest.mark.variant("stock")          # the Claude build opens Claude on this hold
 def test_short_hold_does_not_open_the_power_menu(watch):
     watch.press_button(hold=1.5)
     watch.run(1.0)

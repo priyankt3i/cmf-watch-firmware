@@ -123,7 +123,7 @@ that still behaves like stock passes.
 
 ```
 pytest emulator/tests -n 4                            # the repo's original.bin, 4 workers (~5 min)
-pytest emulator/tests -n 4 --firmware patched_ota.bin # another build
+pytest emulator/tests -n 4 --firmware build/claude.bin # the Claude build (tools/claude_patch.py)
 pytest emulator/tests -k app_opens                    # just the apps
 pytest emulator/tests --update-golden                 # re-record the screens after an intended change
 ```
@@ -134,7 +134,15 @@ pytest emulator/tests --update-golden                 # re-record the screens af
 | `test_navigation.py` | swipes around the face's pages (both ways), quick settings, notifications, long press face picker, button to the app list and back, crown and swipe scrolling of the list, crown on the face |
 | `test_apps.py` | all 25 apps open from the list to their own view and screen, and the button returns to the face |
 | `test_controls.py` | quick-settings wrist raise toggle, do not disturb and power saving prompts, flashlight and settings buttons, stopwatch start and pause, calculator 7 + 8 |
+| `test_claude.py` | the Claude build only: long press on the face and a 0.6-1.8 s button hold open Claude (Voice Assistant); short press, the power menu and holds off the face are unchanged |
 | `stock_ui.py` | where things are on the stock screens (list rows, buttons); one place to update if a firmware moves them |
+
+Tests marked `variant("stock")` or `variant("claude")` run only on that
+firmware; the suite tells the two apart from the firmware's code
+(`tools/claude_patch.py --check`), or `--variant` sets it. On the Claude build
+the two stock expectations it changes on purpose (long press on the face opens
+the face picker; a 1.5 s button hold does nothing) are skipped and
+`test_claude.py` runs instead.
 
 Each test boots its own watch from a flash state saved after the first
 power-on (built once per firmware, cached in `tests/.cache/`), so tests are

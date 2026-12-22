@@ -9,6 +9,12 @@ firmware. Run it against any firmware build to see what changed:
     pytest emulator/tests --firmware my_build.bin -n 4  # another build, 4 workers
     pytest emulator/tests --update-golden               # re-record the screens
 
+Tests marked @pytest.mark.variant("stock") or ("claude") run only on that
+firmware: the Claude build (tools/claude_patch.py) changes what a long press
+on the face does, so the stock expectation for it is skipped there and the
+Claude tests run instead. The variant is detected from the firmware's code;
+--variant overrides it.
+
 Every test boots its own watch from the same saved flash state, so tests are
 independent and runs are deterministic.
 """
@@ -23,9 +29,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EMU = os.path.dirname(HERE)
 REPO = os.path.dirname(EMU)
 sys.path.insert(0, EMU)
+sys.path.insert(0, os.path.join(REPO, "tools"))
 
 import leopard_emu as L  # noqa: E402
 import watch as W  # noqa: E402
+import claude_patch  # noqa: E402
 
 GOLDEN = os.path.join(HERE, "golden")
 OUTPUT = os.path.join(HERE, "output")      # failure artifacts (gitignored)
@@ -42,6 +50,9 @@ def pytest_addoption(parser):
     g.addoption("--setup-poke", default="0x%X:%d" % W.SETUP_DONE_POKE[:2],
                 help="ADDR:VALUE RAM byte that marks first-boot setup done (default: the stock "
                      "build's); 'none' to leave the watch in first-boot setup")
+    g.addoption("--variant", choices=("auto", "stock", "claude"), default="auto",
+                help="which behaviour to expect: stock firmware, or with the Claude entry points "
+                     "(default: detected from the firmware)")
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -59,6 +70,24 @@ def firmware(request):
     if not os.path.exists(path):
         pytest.skip("no firmware at %s (pass --firmware or set WATCH_FIRMWARE)" % path)
     return L.load_firmware(path)
+
+
+@pytest.fixture(scope="session")
+def variant(request, firmware):
+    """'claude' if the firmware has the Claude entry-point patches, else 'stock'."""
+    v = request.config.getoption("--variant")
+    if v == "auto":
+        v = "claude" if claude_patch.is_patched(firmware["app.bin"]) else "stock"
+    return v
+
+
+@pytest.fixture(autouse=True)
+def _only_on_variant(request):
+    marker = request.node.get_closest_marker("variant")
+    if marker:
+        v = request.getfixturevalue("variant")
+        if v not in marker.args:
+            pytest.skip("expects %s firmware; this is %s" % (" or ".join(marker.args), v))
 
 
 @pytest.fixture(scope="session")
@@ -141,6 +170,7 @@ def _safe(name):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "max_boots(n): allow the watch n boots (default 1: no reboot)")
+    config.addinivalue_line("markers", "variant(*names): run only on these firmware variants ('stock', 'claude')")
 
 
 # -- golden screens ---------------------------------------------------------------
